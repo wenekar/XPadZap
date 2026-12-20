@@ -10,8 +10,51 @@ const OLD_4: Version = (5, 9, 328);
 const TARGET: Version = (5, 23, 6);
 const TARGET_4: Version = (5, 23, 330);
 
-const START: [Version; 3] = [OLD_MAIN, OLD_4, OLD_MAIN];
+pub(super) const START: [Version; 3] = [OLD_MAIN, OLD_4, OLD_MAIN];
+// Seen after busy BEGIN(2) and restart-required BEGIN(4), before any data.
+// Also reported after a partial transfer: never authorize this as a fresh start.
+pub(super) const RESTARTED_FOUR: [Version; 3] = [OLD_MAIN, OLD_4, super::INCOMPLETE];
 const FINISH: [Version; 3] = [TARGET, TARGET_4, TARGET];
+pub(super) const MAIN_PENDING: [Version; 3] = [OLD_MAIN, TARGET_4, TARGET];
+
+// GetVersion extension observed after the application upgrade (xboxctl PR 21).
+// The only page added to stage 2 must be entirely padding, and free between
+// the old component and both relocated application images. No other layout.
+pub(super) fn check_partition(stage: u32, raw: &[u8], finished: bool) -> Result<(), String> {
+    let (base, len): (u32,u32) = match stage {
+        1 => (0x1000_0000, 0x5000),
+        2 => (0x1000_5000, if finished { 0x22000 } else { 0x21000 }),
+        3 | 4 => (0x1002_7000, 0x7e000),
+        _ => return Err("unexpected partition".into()),
+    };
+    if raw.len() != 26 || super::parse_query_reply(raw, stage).is_none()
+        || raw[14..18] != 0x1a25_3a45u32.to_le_bytes() || raw[18..22] != base.to_le_bytes()
+        || raw[22..26] != len.to_le_bytes() {
+        return Err(format!("stage {stage} did not report the expected address and size"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_main_info(info: &[u8]) -> Result<(), String> {
+    if info.get(2..4) != Some(&[2,0]) || info.get(8..12) != Some(&4096u32.to_le_bytes()) {
+        return Err("expected Series protocol 2 and 4096-byte maximum write".into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_other_partitions<L: super::Link>(s: &mut super::Session<L>) -> Result<(), String> {
+    for stage in [1u32,5,6,7] {
+        if super::stop_requested() { return Err("stopped during layout check".into()); }
+        let r = s.query_raw(stage)?;
+        if stage == 1 {
+            check_partition(1, &r, false)?;
+        } else if !r.starts_with(&[1,2]) || !(r.len() == 2 || (matches!(r.len(),6|14|26)
+            && r[2..6] == stage.to_le_bytes() && r[6..].iter().all(|&b| b == 0))) {
+            return Err(format!("cannot exclude component {stage} (reply length {}, status {:?})",r.len(),r.get(1)));
+        }
+    }
+    Ok(())
+}
 
 pub(super) enum Release { Other, Merl5236 }
 
@@ -54,11 +97,27 @@ pub(super) fn approve(id: Option<(u16, u16)>, plan: &Plan<'_>, versions: &[Versi
     preflight(SERIES, plan, versions)
 }
 
+/// USB switched to 5.23 on the return from COMMIT(3) while stage 2
+/// still reported 5.9.2709. Require both commits in this run and the
+/// exact fresh tuple. A restart-only BEGIN(2) must preserve that reading.
+pub(super) fn check_descriptor(bcd: u16, versions: &[Version], update: &super::Update) -> Result<(), String> {
+    if update.main_only {
+        if bcd == 0x0517 && versions == if update.flashed[0] { FINISH } else { MAIN_PENDING } { return Ok(()); }
+        return Err("USB firmware or components changed during deferred stage 2".into());
+    }
+    if update.flashed == [false, true, true] && versions == MAIN_PENDING {
+        match (update.just_committed, update.last_bcd) {
+            (Some(2), Some(0x0509)) => {} // manifest index 2 is stage 3
+            (None, Some(previous)) if bcd == previous => {}
+            _ => return Err("USB firmware changed outside the shared stage 4/3 transition".into()),
+        }
+        if super::check_descriptor(bcd, TARGET).is_ok() { return Ok(()); }
+    }
+    super::check_descriptor(bcd, versions[0])
+}
+
 /// Called only after a validated snapshot and a status 4 on begin(2).
 /// A busy 4, busy 3, or busy 2 with no remaining work is a hard stop.
 pub(super) fn after_busy_main(v: &[Version]) -> Option<usize> {
-    match v {
-        [OLD_MAIN, OLD_4, OLD_MAIN] => Some(1),
-        _ => None,
-    }
+    (v == START || v == RESTARTED_FOUR).then_some(1)
 }

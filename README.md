@@ -2,9 +2,9 @@
 
 **Experimental Linux branch of [NerdZap/XPadZap](https://github.com/NerdZap/XPadZap). Firmware writing is disabled by default.**
 
-`series-x-1914` investigates the USB upgrade from **5.9.2709 to MERL 5.23.6** on the standard Series controller (`045e:0b12`), not the console. It has **not** been validated on a physical Series controller. The GUI does not offer Series writes. Do not flash a working controller without independent recovery available.
+`series-x-1914` investigates the USB upgrade from **5.9.2709 to MERL 5.23.6** on the standard Series controller (`045e:0b12`), not the console. **One controller reached all three target versions after five stops and a separately guarded continuation. This is not a tested single-pass upgrade or a general recovery tool.** USB 5.23 alone did not establish completion. See [the incident notes](TESTED.md). The GUI does not offer Series writes. Do not flash a working controller without independent recovery available.
 
-The branch checks all three firmware components after each restart. If the main component is busy, the experimental updater can defer it rather than skip it. A change to an earlier component stops the run even if the USB version still looks correct. The simulator tests these decisions; it cannot prove that a controller will boot or recover.
+The branch checks all three firmware components after each restart. If the main component is busy, the experimental updater can defer it rather than skip it. A regression in a committed component stops the run even if the USB version still looks correct. A stage 4 restart can leave stage 3 reporting zero and analog inputs unavailable **before any data transfer**. The [normal deferred-stage path](DEVELOPING.md#series-1914-testing-deferred-stage-2) only applies within the same run. It cannot resume an interrupted update. The simulator tests these decisions; it cannot prove that a controller will boot or recover.
 
 See [development and offline testing](DEVELOPING.md), [validation limits](TESTED.md) and [recovery guidance](RECOVERY.md). The One S regression paths remain separate. Elite Series 2 and Adaptive controller writes are disabled, including with `--allow-unverified`.
 
@@ -13,6 +13,7 @@ See [development and offline testing](DEVELOPING.md), [validation limits](TESTED
 | Operation | Effect on the controller |
 | --- | --- |
 | `capabilities`, `inspect <local file>` | No device access. |
+| `recovery-check <local file>` | Offline check of the prior 1914 stop against the private journal, trace and shared marker. Does not touch USB, change records or permit a retry. |
 | `status`, `list` | USB discovery. Reads descriptors without claiming the controller or requesting a restart. |
 | `pad`, GUI tester | Opens a gamepad input device. Can send vibration commands; not passive discovery. |
 | `version`, `probe`, GUI exact check, test build’s `flash --dry-run` | Can detach the input driver and restart the controller. Input may not return. These checks are not hardware-validated on this branch. |

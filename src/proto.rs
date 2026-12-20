@@ -17,6 +17,7 @@
 //! Every message of a session takes the next number of one 8-bit host counter.
 
 pub(crate) mod series;
+pub(crate) mod recovery;
 
 use crate::{gip, image};
 use sha1::{Digest as _, Sha1};
@@ -282,6 +283,11 @@ pub struct Session<'l, L: Link> {
     link: &'l mut L,
     seq: u8,
     device_seq: Option<u8>,
+    intervening_status: bool,
+    verify_block_gaps: bool,
+    continuation: bool,
+    pending_recheck: bool,
+    gap_count: u8,
     request_ack: Option<(u8, u16)>,
     pub log: Vec<Op>,
     last_ts: Instant,
@@ -311,7 +317,8 @@ fn sha1_of(b: &[u8]) -> [u8; 20] { let mut h = Sha1::new(); h.update(b); h.final
 
 impl<'l, L: Link> Session<'l, L> {
     pub fn new(link: &'l mut L) -> Self {
-        Session { link, seq: 2, device_seq: None, request_ack: None, log: Vec::new(), last_ts: Instant::now(), t0: Instant::now(), ts: true,
+        Session { link, seq: 2, device_seq: None, intervening_status: false,
+            verify_block_gaps: false, continuation: false, pending_recheck: false, gap_count: 0, request_ack: None, log: Vec::new(), last_ts: Instant::now(), t0: Instant::now(), ts: true,
             risk: WriteRisk::NONE, cur_stage: None, cur_block: None, strays: 0, fault_code: None, expected_id: None, reset_disconnected: false }
     }
 
@@ -344,7 +351,12 @@ impl<'l, L: Link> Session<'l, L> {
         Err(self.fault(code, detail, status))
     }
 
-    fn next_seq(&mut self) -> u8 { let s = self.seq; self.seq = self.seq.wrapping_add(1); s }
+    // Series GIP counts 1..=255, not 0..=255 (PR #1 trace 2: 254,255,1,2).
+    fn successor(&self, n: u8) -> u8 {
+        if n == 255 && self.expected_id == Some(series::SERIES) { 1 } else { n.wrapping_add(1) }
+    }
+
+    fn next_seq(&mut self) -> u8 { let s = self.seq; self.seq = self.successor(s); s }
 
     fn send_small(&mut self, cmd: u8, flags: u8, payload: &[u8]) -> Result<u8, String> {
         let seq = self.next_seq();
@@ -360,15 +372,34 @@ impl<'l, L: Link> Session<'l, L> {
         Ok(())
     }
 
-    fn pump(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+    fn pump(&mut self, timeout: Duration, awaited: Option<u8>) -> Result<Option<Incoming>, String> {
         let p = match self.link.recv(timeout)? { Some(p) => p, None => return Ok(None) };
         if p.is_empty() { return Ok(Some(Incoming::Other)); }
-        if p[0] == 0x02 { return Ok(Some(Incoming::Announce)); }
+        if p[0] == 0x02 {
+            if self.continuation && !matches!(self.log.last(),Some(Op::Reset(_))) {
+                return Ok(Some(Incoming::Malformed("new announcement during same-connection continuation")));
+            }
+            return Ok(Some(Incoming::Announce));
+        }
         if p[0] == 0x01 {
             return Ok(Some(match gip::parse_ack(&p) {
                 Some(a) => Incoming::Ack(a),
                 None => Incoming::Malformed("malformed GIP acknowledgment"),
             }));
+        }
+        // The Series device's heartbeat shares its reply counter (observed
+        // HASH 20, status 21, DATA 22). Only count an actually received,
+        // contiguous status after firmware traffic has established the counter.
+        // Do not let unsolicited reports walk it around to a stale reply.
+        if self.expected_id == Some(series::SERIES) && self.device_seq.is_some()
+            && !matches!(self.log.last(), Some(Op::Reset(_)))
+            && matches!(p.as_slice(), [3, 0x20, _, 4, _, _, _, _]) {
+            if self.intervening_status || self.device_seq.is_some_and(|n| self.successor(n) != p[2]) {
+                return Ok(Some(Incoming::Malformed("unexpected GIP status sequence")));
+            }
+            self.intervening_status = true;
+            self.device_seq = Some(p[2]);
+            return Ok(Some(Incoming::Other));
         }
         if p[0] == 0x0c {
             if !(5..=64).contains(&p.len()) || p[1] != 0x30 || p.len() != 4 + p[3] as usize {
@@ -381,12 +412,22 @@ impl<'l, L: Link> Session<'l, L> {
                     return self.fail("identity-mismatch", reason, None);
                 }
             }
-            // The device counts its own replies, independently of host request
-            // numbers. Reject gaps and duplicates, including across u8 wrap.
-            if self.device_seq.is_some_and(|last| p[2] != last.wrapping_add(1)) {
-                return Ok(Some(Incoming::Malformed("duplicate or out-of-order firmware reply")));
+            // A missing number is not evidence of a heartbeat. A single lost
+            // number during a block can only trigger an independent readback,
+            // never authorize a write, skip or commit on its own.
+            if let Some(last) = self.device_seq.filter(|&last| p[2] != self.successor(last)) {
+                let block_reply = matches!((awaited, &p[4..]), (Some(4), [4,0]))
+                    || (awaited == Some(3) && p.len() == 26 && p[4..6] == [3,0]);
+                if !self.verify_block_gaps || self.expected_id != Some(series::SERIES) || !block_reply
+                    || self.request_ack.is_some() || self.cur_block.is_none() || self.pending_recheck
+                    || self.intervening_status || self.gap_count >= 16 || p[2] != self.successor(self.successor(last)) {
+                    return Ok(Some(Incoming::Malformed("duplicate or out-of-order firmware reply")));
+                }
+                self.pending_recheck = true;
+                self.gap_count += 1;
             }
             self.device_seq = Some(p[2]);
+            self.intervening_status = false;
             // Only wait_reply can acknowledge a frame, after checking its phase.
             return Ok(Some(Incoming::Fw(p)));
         }
@@ -394,10 +435,10 @@ impl<'l, L: Link> Session<'l, L> {
     }
 
     // A USB read (including a stalled endpoint retry) can return after its requested timeout.
-    fn pump_until(&mut self, deadline: Instant, poll: Duration) -> Result<Option<Incoming>, String> {
+    fn pump_until(&mut self, deadline: Instant, poll: Duration, awaited: Option<u8>) -> Result<Option<Incoming>, String> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() { return Ok(None); }
-        let packet = self.pump(left.min(poll))?;
+        let packet = self.pump(left.min(poll), awaited)?;
         if Instant::now() >= deadline { return Ok(None); }
         match packet {
             Some(Incoming::Malformed(detail)) => self.fail("bad-reply", detail.into(), None),
@@ -409,7 +450,7 @@ impl<'l, L: Link> Session<'l, L> {
     // session cap so strays cannot walk the device counter through a full turn.
     // An 8-bit number reused after legitimate traffic is not proof of freshness.
     fn note_stray(&mut self, seen: &mut bool) -> Result<(), String> {
-        if *seen || self.strays >= MAX_SESSION_STRAYS {
+        if self.continuation || *seen || self.strays >= MAX_SESSION_STRAYS {
             return self.fail("bad-reply", "too many stray firmware replies or ACKs".into(), None);
         }
         *seen = true;
@@ -423,7 +464,7 @@ impl<'l, L: Link> Session<'l, L> {
 
     fn wait_reply_until(&mut self, cmd: u8, deadline: Instant) -> Result<Vec<u8>, String> {
         let mut stray = false;
-        while let Some(packet) = self.pump_until(deadline, Duration::MAX)? {
+        while let Some(packet) = self.pump_until(deadline, Duration::MAX, Some(cmd))? {
             match packet {
                 Incoming::Ack(a) if a.cmd == 0x0c => {
                     if self.request_ack != Some((a.seq, a.received)) || a.window != 0 {
@@ -457,7 +498,7 @@ impl<'l, L: Link> Session<'l, L> {
     // Unlike a reply timeout, silence here allows another send. Even a read
     // returning after its timeout must not hide traffic preceding that send.
     fn observe_no_firmware(&mut self, timeout: Duration, unexpected: &str) -> Result<Option<Incoming>, String> {
-        let detail = match self.pump(timeout)? {
+        let detail = match self.pump(timeout, None)? {
             Some(Incoming::Malformed(detail)) => detail,
             Some(Incoming::Fw(_)) | Some(Incoming::Ack(gip::Ack { cmd: 0x0c, .. })) => unexpected,
             packet => return Ok(packet),
@@ -566,7 +607,7 @@ impl<'l, L: Link> Session<'l, L> {
         let mut stray = false;
         while Instant::now() < deadline {
             if self.ts && self.last_ts.elapsed() >= Duration::from_millis(500) { self.timestamp()?; }
-            match self.pump_until(deadline, Duration::from_millis(250))? {
+            match self.pump_until(deadline, Duration::from_millis(250), None)? {
                 Some(Incoming::Ack(a)) if a.seq == seq => return Ok(a),
                 Some(Incoming::Ack(a)) if a.cmd == 0x0c => self.note_stray(&mut stray)?,
                 Some(Incoming::Fw(_)) => return self.fail("bad-reply", "firmware reply before the end of the data transfer".into(), None),
@@ -583,11 +624,19 @@ impl<'l, L: Link> Session<'l, L> {
         if deadline.is_some_and(|d| until >= d) { return Err(DATA_STALLED.into()); }
         let mut timeout = pause;
         for _ in 0..MAX_PAUSE_READS {
+            let had_status = self.intervening_status;
             let packet = self.observe_no_firmware(timeout, unexpected)?;
             if deadline.is_some_and(|d| Instant::now() >= d) { return Err(DATA_STALLED.into()); }
             if packet.is_none() { return Ok(()); }
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() { break; }
+            if left.is_zero() {
+                // A Series heartbeat on the last poll is not itself a quiet read.
+                // Require one more bounded poll, without extending the data deadline.
+                if had_status || !self.intervening_status { break; }
+                timeout = Duration::from_millis(1);
+                if deadline.is_some_and(|d| Instant::now() + timeout >= d) { return Err(DATA_STALLED.into()); }
+                continue;
+            }
             // Round up to whole USB milliseconds: don't shorten the pause or
             // turn a sub-millisecond remainder into an infinite (zero) wait.
             timeout = Duration::from_millis(left.as_nanos().div_ceil(1_000_000) as u64);
@@ -640,7 +689,21 @@ impl<'l, L: Link> Session<'l, L> {
         }
     }
 
-    fn block(&mut self, s: &PlanStage, index: usize) -> Result<Block, String> {
+    // No DATA retransmission. Use a new request, ACK and contiguous, matching
+    // device hash for this exact address. A gap on the recheck is terminal.
+    fn confirm_block(&mut self, request: &[u8], expected: &[u8]) -> Result<(),String> {
+        self.wait_quiet(PAUSE_AFTER_STATUS, None, "unexpected traffic before hash confirmation")?;
+        self.send_fw(request)?;
+        let check = self.wait_reply(3, REPLY_TIMEOUT)?;
+        if check.len() != 22 || check[..2] != [3,0] || check[2..] != *expected {
+            return self.fail("bad-reply", "independent block hash after sequence gap did not confirm the data".into(), None);
+        }
+        self.pending_recheck = false;
+        trace_note("confirmed block hash after a single missing sequence number");
+        Ok(())
+    }
+
+    fn block(&mut self, s: &PlanStage, index: usize, must_match: bool) -> Result<Block, String> {
         let off = index * 0x1000;
         let addr = s.addr + off as u32;
         let new = &s.data[off..off + 0x1000];
@@ -652,7 +715,11 @@ impl<'l, L: Link> Session<'l, L> {
         self.send_fw(&p)?;
         let r = self.wait_reply(0x03, REPLY_TIMEOUT)?;
         if r.len() == 22 && r[1] == 0x00 {
-            if r[2..22] == sha1_of(new) { return Ok(Block::Skipped); } // device already holds exactly this block
+            if self.pending_recheck { self.confirm_block(&p, &r[2..])?; }
+            if r[2..22] == sha1_of(new) { return Ok(Block::Skipped); }
+            if must_match {
+                return self.fail("prefix-mismatch", "a previously transferred stage 4 block did not match the pinned image; refusing to overwrite it".into(), None);
+            }
         } else if r.len() >= 2 && r[1] == 0x09 {
             return Ok(Block::NotInProgress);
         } else if r.len() >= 2 && r[1] != 0x00 {
@@ -674,6 +741,7 @@ impl<'l, L: Link> Session<'l, L> {
             let status = st.get(1).copied();
             return self.fail("block-rejected", format!("the controller rejected block 0x{addr:08x} (reply {})", image::hex(&st)), status);
         }
+        if self.pending_recheck { self.confirm_block(&p, &sha1_of(new))?; }
         Ok(Block::Written)
     }
 
@@ -729,6 +797,10 @@ pub fn probe_session_reset<L: Link>(link: &mut L, stages: &[PlanStage], reset: b
 /// for a new enumeration of what may be an entirely different controller.
 /// Successful cleanup reports whether this handle observed USB device loss.
 pub(crate) fn probe_session_checked<L: Link>(link: &mut L, stages: &[PlanStage], reset: bool, id: Option<(u16, u16)>, on: &mut dyn FnMut(Event)) -> Result<(ProbeResult, Result<bool, String>), String> {
+    probe_with_layout(link, stages, reset, id, on, None)
+}
+
+pub(crate) fn probe_with_layout<L: Link>(link: &mut L, stages: &[PlanStage], reset: bool, id: Option<(u16, u16)>, on: &mut dyn FnMut(Event), main_finished: Option<bool>) -> Result<(ProbeResult, Result<bool, String>), String> {
     let mut s = Session::new(link);
     s.expected_id = id;
     s.ts = timestamps_wanted(stages);
@@ -757,9 +829,14 @@ pub(crate) fn probe_session_checked<L: Link>(link: &mut L, stages: &[PlanStage],
         let identity = check_info(&info, id);
         res.info = Some(info);
         identity?;
+        if main_finished.is_some() {
+            series::check_main_info(res.info.as_deref().unwrap())?;
+            series::check_other_partitions(&mut s)?;
+        }
         for st in stages {
             check_stop()?;
             let raw = s.query_raw(st.stage)?;
+            if let Some(done) = main_finished { series::check_partition(st.stage, &raw, done)?; }
             let ver = parse_query_reply(&raw, st.stage);
             res.stages.push(ProbeStage { stage: st.stage, raw, ver, expected: st.ver });
             if ver.is_none() { return Err(format!("malformed version reply for stage {}", st.stage)); }
@@ -903,6 +980,9 @@ struct Update {
     flashed: Vec<bool>,
     shared_three: Option<usize>,
     allow_zero_three: bool,
+    series_four_restart: bool,
+    require_four_prefix: usize,
+    main_only: bool,
     just_committed: Option<usize>,
     last_bcd: Option<u16>,
 }
@@ -912,7 +992,7 @@ impl Update {
         let shared_three = check_source(id, stages, versions).map_err(refuse_approval)?;
         let allow_zero_three = id == series::SERIES || id == ONE_S;
         Ok(Self { id, snapshot: Snapshot::Checked(versions.to_vec()), flashed: vec![false; stages.len()],
-            shared_three, allow_zero_three, just_committed: None, last_bcd: None })
+            shared_three, allow_zero_three, series_four_restart: false, require_four_prefix: 0, main_only: false, just_committed: None, last_bcd: None })
     }
 
     fn reboot(&mut self, index: usize, target: Version, flashed: bool) {
@@ -946,7 +1026,7 @@ impl Update {
 }
 
 /// One USB session (from enumeration to the next reset). Only acknowledged
-/// commits advance the approved snapshot. No committed stage is written twice.
+/// commits advance a stage to target. No committed stage is written twice.
 fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut Update, on: &mut dyn FnMut(Event)) -> Result<End, String> {
     s.ts = timestamps_wanted(stages);
     s.expected_id = Some(update.id);
@@ -971,14 +1051,21 @@ fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut U
         if let Err((code, e)) = validate_info(&r, Some(update.id)) {
             return s.fail(code, format!("{e} (reply {})", image::hex(&r)), None);
         }
+        if update.main_only {
+            if let Err(e) = series::check_main_info(&r).and_then(|_| series::check_other_partitions(s)) {
+                return s.fail("inconsistent-stages", e, None);
+            }
+        }
     }
+    let layout = update.main_only.then_some(update.flashed[0]);
     let start = resume.unwrap_or(0);
+    let after_four_restart = std::mem::take(&mut update.series_four_restart);
     let mut versions = Vec::with_capacity(stages.len());
     let mut mismatch = None;
     for i in start..stages.len() {
         update.check_stop(s)?;
         let st = &stages[i];
-        let v = query_checked(s, st.stage)?;
+        let v = query_checked(s, st.stage, layout)?;
         versions.push(v);
         if s.risk.state == State::StageCommitted && s.risk.stage == Some(st.stage) && v == st.ver {
             s.risk.version_confirmed = true;
@@ -987,10 +1074,14 @@ fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut U
             return s.fail("not-kept", format!("stage {} still differs after it was written, stopping without writing it again", st.stage), None);
         }
         // A concurrent stop must not hide an inconsistency already observed.
-        // Freeze the first post-4 observation of 3 across restart-only BEGINs.
+        // Freeze the first authorized zero observation. A restart alone is not
+        // a commit; the Series exception is only for the immediately following scan.
         match &mut update.snapshot {
             Snapshot::Checked(expected) => {
-                if update.shared_three == Some(i) && update.allow_zero_three && update.just_committed == Some(i - 1) && v == INCOMPLETE {
+                if after_four_restart && st.stage == 3 && versions == series::RESTARTED_FOUR {
+                    expected[i] = INCOMPLETE;
+                    trace_note("stage 3 reports zero after BEGIN(4) restart; stage 4 still pending");
+                } else if update.shared_three == Some(i) && update.allow_zero_three && update.just_committed == Some(i - 1) && v == INCOMPLETE {
                     expected[i] = INCOMPLETE;
                 }
                 if v != expected[i] {
@@ -1011,7 +1102,7 @@ fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut U
                 let bcd = s.link.usb_bcd();
                 let check = match bcd {
                     None => Err("missing USB firmware descriptor".into()),
-                    Some(v) if series => check_descriptor(v, versions[0]),
+                    Some(v) if series => series::check_descriptor(v, &versions, update),
                     Some(v) => one_s_descriptor(v, update.last_bcd, update.just_committed.is_some(), stages, &versions),
                 };
                 if let Err(e) = check {
@@ -1041,18 +1132,21 @@ fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut U
     };
     let status = loop {
         let st = &stages[m];
+        if update.main_only && (m != 0 || st.stage != 2 || versions != series::MAIN_PENDING || update.flashed[0]) {
+            return s.fail("inconsistent-stages", "only the pending stage 2 can be started".into(), None);
+        }
         // Recheck the entire approved snapshot, including before a deferred
         // BEGIN. The part about to be written is always the last one queried.
         if matches!(update.snapshot, Snapshot::Checked(_)) {
             for (part, &expected) in stages.iter().zip(&versions) {
                 update.check_stop(s)?;
-                if part.stage != st.stage && query_checked(s, part.stage)? != expected {
+                if part.stage != st.stage && query_checked(s, part.stage, layout)? != expected {
                     return s.fail("inconsistent-stages", format!("stage {} changed before the write", part.stage), None);
                 }
             }
         }
         update.check_stop(s)?;
-        if resume.is_none() && query_checked(s, st.stage)? != versions[m] {
+        if resume.is_none() && query_checked(s, st.stage, layout)? != versions[m] {
             return s.fail("inconsistent-stages", format!("stage {} changed before the write", st.stage), None);
         }
         s.cur_stage = Some(st.stage);
@@ -1062,6 +1156,9 @@ fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut U
             return s.fail("stopped", "stopped before the next step, as requested".into(), None);
         }
         let status = s.begin(st)?;
+        if series && m == 0 && versions == series::RESTARTED_FOUR && status != 4 {
+            return s.fail("inconsistent-stages", "stage 2 did not remain busy while stages 4 and 3 are pending".into(), Some(status));
+        }
         if series && m == 0 && status == 4 {
             if let Some(next) = series::after_busy_main(&versions) {
                 let msg = format!("stage 2 is in use; rechecking all parts before stage {}", stages[next].stage);
@@ -1078,12 +1175,15 @@ fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut U
         0x00 => {
             s.wait_quiet(PAUSE_BEFORE_REQUEST, None, "unexpected firmware traffic after BEGIN")?;
             let total = st.data.len() / 0x1000;
+            s.verify_block_gaps = series && (update.main_only || update.require_four_prefix == 5);
             for i in 0..total {
-                let pause = match s.block(st, i)? {
+                let must_match = st.stage == 4 && i < update.require_four_prefix;
+                let pause = match s.block(st, i, must_match)? {
                     Block::NotInProgress => return not_in_progress(s),
                     Block::Skipped => PAUSE_BEFORE_REQUEST,
                     Block::Written => PAUSE_AFTER_STATUS,
                 };
+                if s.pending_recheck { return s.fail("bad-reply", "unconfirmed block".into(), None); }
                 on(Event::Block { stage: st.stage, done: i as u32 + 1, total: total as u32 });
                 // Observe after notifying the caller, before the next hash or COMMIT.
                 s.wait_quiet(pause, None, "unexpected firmware traffic after block reply")?;
@@ -1092,20 +1192,32 @@ fn run_session<L: Link>(s: &mut Session<L>, stages: &[PlanStage], update: &mut U
             s.reset_and_linger()?;
             Ok(End::Reboot { stage_index: m, flashed: true })
         }
-        0x03 => { s.reset_and_linger()?; Ok(End::Reboot { stage_index: m, flashed: false }) }
+        0x03 => {
+            // On START the only route to BEGIN(4) is a busy BEGIN(2) in
+            // this session. BEGIN(4) can change the pad even before any DATA.
+            if series && st.stage == 4 && (versions == series::START || versions == series::RESTARTED_FOUR) {
+                s.record_risk(State::StageBegun);
+                update.series_four_restart = versions == series::START;
+            }
+            s.reset_and_linger()?;
+            Ok(End::Reboot { stage_index: m, flashed: false })
+        }
         0x04 => s.fail("component-in-use", format!("the controller says stage {} is in use right now (status 4)", st.stage), Some(4)),
         other => s.fail("begin-refused", format!("the controller refused to start stage {} (status {other})", st.stage), Some(other)),
     }
 }
 
-fn not_in_progress<L: Link>(s: &mut Session<L>) -> Result<End, String> {
+fn not_in_progress<L: Link, T>(s: &mut Session<L>) -> Result<T, String> {
     s.fail("not-in-progress", "controller reported no update in progress (status 9); refusing to restart the write".into(), Some(9))
 }
 
 /// A version answer that also has to be well formed; anything else is recorded as a bad reply.
-fn query_checked<L: Link>(s: &mut Session<L>, stage: u32) -> Result<(u16, u16, u32), String> {
+fn query_checked<L: Link>(s: &mut Session<L>, stage: u32, layout: Option<bool>) -> Result<(u16, u16, u32), String> {
     s.cur_stage = Some(stage);
     let r = s.query_raw(stage)?;
+    if let Some(done) = layout {
+        if let Err(e) = series::check_partition(stage, &r, done) { return s.fail("inconsistent-stages", e, None); }
+    }
     match parse_query_reply(&r, stage) {
         Some(v) => Ok(v),
         None => { let status = r.get(1).copied().filter(|&b| b != 0); s.fail("bad-reply", format!("unexpected reply when asking for stage {stage} ({})", image::hex(&r)), status) }
@@ -1141,7 +1253,7 @@ pub(crate) fn run_synthetic_update<L: Link>(open: impl UpdateConnections<L>, sta
     assert_eq!((stages.len(), versions.len()), (2, 2));
     assert!(matches!((stages[0].stage, stages[1].stage), (2, 4) | (4, 2)));
     let update = Update { id, snapshot: Snapshot::Checked(versions.to_vec()), flashed: vec![false; 2],
-        shared_three: None, allow_zero_three: false, just_committed: None, last_bcd: None };
+        shared_three: None, allow_zero_three: false, series_four_restart: false, require_four_prefix: 0, main_only: false, just_committed: None, last_bcd: None };
     update_sessions(open, stages, update, on)
 }
 
@@ -1154,6 +1266,7 @@ pub fn run_update_approved<L: Link>(open: impl UpdateConnections<L>, plan: &Plan
 /// On an error the reason is available from `last_fault()`.
 fn update_sessions<L: Link>(mut connections: impl UpdateConnections<L>, stages: &[PlanStage], mut update: Update, on: &mut dyn FnMut(Event)) -> Result<Vec<Vec<Op>>, String> {
     let mut risk = WriteRisk::NONE;
+    if update.main_only { risk.state = State::EarlierStagesDone; }
     let mut logs = Vec::new();
     let mut rejects = 0u32;
     trace_reset();
@@ -1260,7 +1373,7 @@ mod tests {
     fn run_update<L: Link>(open: impl FnMut(usize) -> Result<L, String>, stages: &[PlanStage], id: Option<(u16, u16)>, on: &mut dyn FnMut(Event)) -> Result<Vec<Vec<Op>>, String> {
         if id == Some(series::SERIES) { return Err(refuse_approval("Series updates require an approved preflight snapshot")); }
         let replay = Update { id: id.unwrap_or(ONE_S), snapshot: Snapshot::OneSReplay { resume: None }, flashed: vec![false; stages.len()],
-            shared_three: None, allow_zero_three: false, just_committed: None, last_bcd: None };
+            shared_three: None, allow_zero_three: false, series_four_restart: false, require_four_prefix: 0, main_only: false, just_committed: None, last_bcd: None };
         update_sessions(open, stages, replay, on)
     }
 
@@ -1541,7 +1654,7 @@ mod tests {
     // ---- fault handling: a controller simulated from scratch, with switches for every kind of misbehaviour ----
 
     /// The trace and the last-fault slot are process-wide, so tests that use them take turns.
-    fn guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn guard() -> std::sync::MutexGuard<'static, ()> {
         static G: std::sync::Mutex<()> = std::sync::Mutex::new(());
         G.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1569,7 +1682,7 @@ mod tests {
     }
     impl Knobs { fn ok() -> Knobs { Knobs { begin: 0, hash: None, data: 0, commit: [0x05, 0x03], keeps: true, stray: false, die_after_blocks: None, unknown_begin_once: false, not_in_progress_at_block: None } } }
 
-    mod merl;
+    pub(super) mod merl;
 
     struct Dev { id: (u16, u16), ver: std::collections::HashMap<u32, (u16, u16, u32)>, pending: Option<(u32, (u16, u16, u32))>, written: u32, begins: u32, k: Knobs,
                  memory: std::collections::HashMap<u32, Vec<u8>>, resets: u32 }
@@ -1593,6 +1706,7 @@ mod tests {
                 self.dseq = self.dseq.wrapping_add(1);
                 p.truncate(7); self.out.push_back(p);
             }
+            if self.dseq == 0 && self.dev.borrow().id == series::SERIES { self.dseq = 1; }
             let mut p = vec![0x0c, 0x30, self.dseq, payload.len() as u8];
             p.extend_from_slice(payload);
             self.dseq = self.dseq.wrapping_add(1);

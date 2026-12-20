@@ -18,6 +18,8 @@ libc = "0.2.191"
 [features]
 # Writing firmware is compiled in ONLY for the explicit test build: cargo build --features flash
 flash = []
+# Local Linux diagnostic for the legacy pre-data stop. Does not enable flash.
+legacy-1914 = []
 
 [profile.release]
 opt-level = "s"

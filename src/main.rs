@@ -28,6 +28,7 @@ USAGE
   xpadzap probe [file.bin]              compare firmware versions and restart; writes no firmware
   xpadzap list                          show connected Microsoft USB devices and their firmware version
   xpadzap inspect <file.bin>            check a firmware file: hash vs. its name, stages, flash addresses
+  xpadzap recovery-check <file.bin>     offline Series 1914 failure analysis; no USB, writes or journal changes
   xpadzap catalogue <FirmwareMetadata.json | live>   list what the catalogue offers (live = fetch it now)
   xpadzap fetch <FirmwareMetadata.json> <outdir>   download every file in the catalogue and verify its hash
                                      (files are Microsoft's: for personal use, never redistribute)
@@ -66,6 +67,12 @@ fn main() {
         ["probe", file] if positional(file) => controller_operation(|| api::probe(Some(file))),
         ["list"] => cmd_list(),
         ["inspect", file] if positional(file) => cmd_inspect(file),
+        ["recovery-check", file] if positional(file) => api::recovery::check(file),
+        #[cfg(all(target_os = "linux", feature = "legacy-1914"))]
+        ["legacy-1914", file, "--device", id, action @ ..] if positional(file) => {
+            let Some(selected) = api::DeviceSelection::parse(id) else { std::process::exit(reject("invalid USB selection")); };
+            locked_operation(|| api::legacy::run(file, selected, action))
+        },
         ["catalogue", file] if positional(file) => cmd_catalogue(file),
         ["fetch", file, out] if positional(file) && positional(out) => cmd_fetch(file, out),
         ["flash", args @ ..] => match parse_flash(args) {
@@ -92,18 +99,24 @@ fn operation_lock(name: &[u8]) -> std::io::Result<std::os::unix::net::UnixDatagr
 }
 
 #[cfg(target_os = "linux")]
-fn controller_operation(run: impl FnOnce() -> i32) -> i32 {
+fn locked_operation(run: impl FnOnce() -> i32) -> i32 {
     let _lock = match operation_lock(b"xpadzap.controller-operation") {
         Ok(lock) => lock,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return reject("another XPadZap controller operation is in progress"),
         Err(e) => return reject(format!("cannot lock the controller operation: {e}")),
     };
-    // Exact reads restart the device; the tester can take exclusive input
-    // access. Neither should interfere with a possibly interrupted update.
-    if api::journal_read().is_some() {
-        return reject("An earlier update is unresolved. Preserve its journal and seek independent recovery advice before another controller operation.");
-    }
     run()
+}
+
+#[cfg(target_os = "linux")]
+fn controller_operation(run: impl FnOnce() -> i32) -> i32 {
+    locked_operation(|| {
+        // Even exact reads restart the device; do not disturb an unfinished update.
+        if api::journal_read().is_some() {
+            return reject("An earlier update is unresolved. Preserve its journal and seek independent recovery advice before another controller operation.");
+        }
+        run()
+    })
 }
 
 #[cfg(not(target_os = "linux"))]

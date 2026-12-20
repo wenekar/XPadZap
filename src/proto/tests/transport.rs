@@ -56,6 +56,105 @@ fn ack(seq: u8, received: u16, window: u16) -> Vec<u8> {
 fn numbered(seq: u8, cmd: u8) -> Vec<u8> { vec![0x0c, 0x30, seq, 2, cmd, 0] }
 fn reply(cmd: u8) -> Vec<u8> { numbered(1, cmd) }
 
+// Model 1914, stage 4 block 2: HASH(20), a GIP status(21) during the
+// pre-data pause, DATA success(22). Payloads below are synthetic.
+#[test]
+fn series_interleaved_status_occupies_one_device_sequence_number() {
+    let _g = guard();
+    let status = vec![3, 0x20, 21, 4, 0, 0, 0, 0];
+    let mut wire = Wire::new([numbered(20, 3), status, ack(19, 4104, 0), numbered(22, 4)]);
+    let mut s = Session::new(&mut wire);
+    s.expected_id = Some(series::SERIES);
+    s.wait_reply(3, REPLY_TIMEOUT).unwrap();
+    assert!(matches!(s.observe_no_firmware(PAUSE_AFTER_HASH, "unexpected"), Ok(Some(Incoming::Other))));
+    assert_eq!(s.wait_data_ack(19, Instant::now()+REPLY_TIMEOUT).unwrap().received, 4104);
+    assert_eq!(s.wait_reply(4, REPLY_TIMEOUT).unwrap(), [4,0]);
+    assert_eq!(wire.sent, [ack(20,2,0), ack(22,2,0)]);
+}
+
+// The stage 2 stop was different: the device ACKed the HASH request,
+// but heartbeat 48 arrived with no firmware reply 47. Neither an ACK
+// nor a heartbeat can substitute for the missing hash of block 11.
+#[test]
+fn deferred_main_missing_hash_never_sends_block_eleven() {
+    let _g = guard();
+    let mut wire = Wire::new([ack(38,9,0), vec![3,0x20,48,4,0,0,0,0]]);
+    let mut s = Session::new(&mut wire);
+    s.expected_id = Some(series::SERIES);
+    s.verify_block_gaps = true;
+    s.device_seq = Some(46);
+    s.seq = 38;
+    s.cur_stage = Some(2);
+    s.record_risk(State::StagePartial);
+    let part = PlanStage { stage:2, addr:0x10005000, len:0x22000, ver:(5,23,6), data:&[0;0x22000] };
+    assert!(matches!(s.block(&part,10,false), Err(e) if e.contains("unexpected GIP status sequence")));
+    assert_eq!(s.request_ack,None);
+    assert_eq!(s.log,[Op::BlockBegin(0x1000f000)]);
+    assert_eq!(s.risk.state,State::StagePartial);
+    assert_eq!(wire.sent,[vec![12,48,38,9,3,0,0xf0,0,0x10,0,0x10,0,0]]);
+}
+
+#[test]
+fn last_poll_heartbeat_requires_a_quiet_followup() {
+    let _g = guard();
+    struct LateHeartbeat { reads: usize, next: Option<Vec<u8>> }
+    impl Link for LateHeartbeat {
+        fn send(&mut self,_: &[u8])->Result<(),String> { panic!("no sends during pause") }
+        fn recv(&mut self, t: Duration)->Result<Option<Vec<u8>>,String> {
+            self.reads += 1;
+            if self.reads == 1 {
+                std::thread::sleep(t);
+                return Ok(Some(vec![3,0x20,21,4,0,0,0,0]));
+            }
+            Ok(self.next.take())
+        }
+    }
+    for next in [None, Some(numbered(22,4)), Some(ack(19,4104,0))] {
+        let quiet = next.is_none();
+        let mut wire = LateHeartbeat { reads:0, next };
+        let mut s = Session::new(&mut wire);
+        s.expected_id = Some(series::SERIES);
+        s.device_seq = Some(20);
+        assert_eq!(s.wait_data_pause(PAUSE_BEFORE_REQUEST, Instant::now()+REPLY_TIMEOUT).is_ok(), quiet);
+        assert_eq!(wire.reads, 2);
+    }
+}
+
+#[test]
+fn series_wraps_from_255_to_one_but_not_two_or_zero() {
+    let _g = guard();
+    for next in [0, 1, 2, 255] {
+        let mut wire = Wire::new([numbered(254,3), numbered(255,4), numbered(next,3)]);
+        let mut s = Session::new(&mut wire);
+        s.expected_id = Some(series::SERIES);
+        s.seq = 255;
+        assert_eq!([s.next_seq(),s.next_seq()], [255,1]);
+        s.wait_reply(3, REPLY_TIMEOUT).unwrap();
+        s.wait_reply(4, REPLY_TIMEOUT).unwrap();
+        assert_eq!(s.wait_reply(3, REPLY_TIMEOUT).is_ok(), next==1);
+    }
+}
+
+#[test]
+fn no_inferred_skips_or_counter_walk_from_status_traffic() {
+    let _g = guard();
+    let status = vec![3, 0x20, 21, 4, 0, 0, 0, 0];
+    for (id, middle, reply) in [
+        (series::SERIES, vec![], 22), (ONE_S, vec![status.clone()], 22),
+        (series::SERIES, vec![status[..7].to_vec()], 22),
+        (series::SERIES, vec![vec![3,0x20,23,4,0,0,0,0]], 22),
+        (series::SERIES, vec![status.clone()], 21),
+        (series::SERIES, vec![status.clone(), vec![3,0x20,22,4,0,0,0,0]], 23),
+    ] {
+        let mut wire = Wire::new([numbered(20,3)].into_iter().chain(middle).chain([numbered(reply,4)]));
+        let mut s = Session::new(&mut wire);
+        s.expected_id = Some(id);
+        s.wait_reply(3, REPLY_TIMEOUT).unwrap();
+        assert!(s.wait_reply(4, REPLY_TIMEOUT).is_err());
+        assert_eq!(wire.sent, [ack(20,2,0)]);
+    }
+}
+
 #[test]
 fn operation_log_counts_only_positively_acknowledged_commits() {
     let _g = guard();

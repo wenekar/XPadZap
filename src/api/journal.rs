@@ -8,13 +8,18 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-const NAME: &str = "update-journal.json";
-const STOP: &str = "update-in-progress";
+pub(super) const NAME: &str = "update-journal.json";
+pub(super) const STOP: &str = "update-in-progress";
 pub(super) const SYSTEM: &str = "/var/lib/xpadzap";
 
 // No identity or private details here. The marker outlives process locks
 // and must be visible even when another user selects a different XDG root.
 pub(super) fn interrupted(dir: &Path, system: &Path) -> Option<Value> {
+    // Never surface an earlier 'untouched' fault as the latest state when a
+    // later, separately journaled attempt could have transferred data.
+    if ["legacy-1914-used", "stage4-prefix-used", "stage4-five-used", "stage2-only-used", "stage2-ten-used"].iter().any(|m| require_absent(&system.join(m)).is_err()) {
+        return Some(json!({"state":"unknown", "error":"A Series recovery may be active or partially programmed. The previous journal alone is not current. Preserve the separate recovery records. Do not disconnect during an update or retry."}));
+    }
     read_record(dir, Some(system))
 }
 
@@ -74,6 +79,23 @@ fn check_storage(dir: &Path, system: &Path, backing: impl Fn(&File) -> io::Resul
     writable_directory(dir, backing)?;
     require_absent(&dir.join(NAME))?;
     Ok(shared)
+}
+
+#[cfg(all(target_os = "linux", feature = "legacy-1914"))]
+pub(super) fn legacy_storage(dir: &Path, system: &Path, origin: super::legacy::Origin) -> io::Result<(File, File)> {
+    let shared = open_system(system, filesystem_type)?;
+    let private = writable_directory(dir, filesystem_type)?;
+    let stem = origin.stem();
+    require_absent(&system.join("stage2-ten-used"))?;
+    if origin != super::legacy::Origin::TenBlocks { require_absent(&system.join("stage2-only-used"))?; }
+    if !matches!(origin, super::legacy::Origin::MainOnly | super::legacy::Origin::TenBlocks) {
+        require_absent(&system.join("stage4-five-used"))?;
+        if origin != super::legacy::Origin::FiveBlocks { require_absent(&system.join("stage4-prefix-used"))?; }
+    }
+    for path in [system.join(format!("{stem}-used")), dir.join(format!("{stem}-attempt.json")), dir.join(format!("{stem}-result.json"))] {
+        require_absent(&path)?;
+    }
+    Ok((shared, private))
 }
 
 pub(super) fn require_storage(dir: &Path, system: &Path) -> io::Result<()> {
@@ -218,6 +240,19 @@ mod tests {
     // the backing type; neither production entry point has a test bypass.
     fn begin_simulated(dir: &Path, system: &Path, record: &Value) -> io::Result<()> {
         begin_with_backing(dir, system, record, |_| Ok(0xef53)) // ext4
+    }
+
+    #[test]
+    fn later_reservation_takes_precedence_without_replacing_old_fault() {
+        let dir = std::env::temp_dir().join(format!("xpz-precedence-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let old = json!({"state":"failed", "controller_state":"untouched"});
+        begin(&dir, &old).unwrap();
+        assert_eq!(interrupted(&dir, &dir).unwrap(), old);
+        write_private(&dir.join("legacy-1914-used"), "").unwrap();
+        assert_eq!(interrupted(&dir, &dir).unwrap()["state"], "unknown");
+        assert_eq!(read(&dir).unwrap(), old);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

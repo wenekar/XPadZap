@@ -6,6 +6,9 @@
 //!   xpadzap flash <path.bin> --expect A.B.C [--allow-unverified] [--experimental-series-1914] [--dry-run]
 //!                                  -> JSON lines (TEST BUILD ONLY, cargo feature "flash"): {"event":...} ... then {"ok":true} or {"error":"..."}
 mod journal;
+#[cfg(all(target_os = "linux", feature = "legacy-1914"))]
+pub(crate) mod legacy;
+pub(crate) mod recovery;
 
 use crate::{catalogue, image, known, link, proto, usb};
 use crate::proto::stop_requested;
@@ -309,11 +312,19 @@ fn read_current_with<L: proto::Link>(d: &usb::Found, stages: &[proto::PlanStage]
     open: impl FnOnce(&usb::Found, bool) -> Result<L, String>,
     wait: impl FnOnce(&usb::Found, std::time::Duration, bool, bool) -> Result<usb::Found, String>,
 ) -> Result<Readback, String> {
+    read_current_layout(d, stages, open, wait, None)
+}
+
+fn read_current_layout<L: proto::Link>(d: &usb::Found, stages: &[proto::PlanStage],
+    open: impl FnOnce(&usb::Found, bool) -> Result<L, String>,
+    wait: impl FnOnce(&usb::Found, std::time::Duration, bool, bool) -> Result<usb::Found, String>,
+    main_finished: Option<bool>,
+) -> Result<Readback, String> {
     #[cfg(unix)]
     install_stop_handlers()?;
     if stop_requested() { return Err(proto::STOP_BEFORE_CLAIM.into()); }
     let mut l = open(d, false)?;
-    let (mut probe, reset) = proto::probe_session_checked(&mut l, stages, true, Some((d.vid, d.pid)), &mut |_| {})?;
+    let (mut probe, reset) = proto::probe_with_layout(&mut l, stages, true, Some((d.vid, d.pid)), &mut |_| {}, main_finished)?;
     drop(l);
     let returned = wait_input(d, matches!(reset, Ok(true)), wait);
     // A stop during the last query, reset, release or input wait must not
@@ -354,13 +365,18 @@ impl Readback {
             let v = s.ver.ok_or_else(|| format!("the controller's answer for part {} is not in a form XPadZap understands", s.stage))?;
             parts.push((s.stage, v));
         }
-        check_descriptor(d, &parts)?;
         Ok(parts)
     }
 
     fn checked(self, d: &usb::Found, stages: &[proto::PlanStage]) -> Result<(Vec<PartVersion>, usb::Found), String> {
+        self.checked_with(d, stages, check_descriptor)
+    }
+
+    fn checked_with(self, d: &usb::Found, stages: &[proto::PlanStage],
+        check: impl FnOnce(&usb::Found, &[PartVersion]) -> Result<(),String>,
+    ) -> Result<(Vec<PartVersion>, usb::Found), String> {
         let read = self.confirm_reset()?;
-        let parts = read.parts(d, stages).map_err(|e| match &read.returned {
+        let parts = read.parts(d, stages).and_then(|parts| { check(d, &parts)?; Ok(parts) }).map_err(|e| match &read.returned {
             Ok(_) => format!("the read-only check failed ({e}); gamepad input returned"),
             Err(r) => format!("the read-only check failed ({e}); restoration failed: {r}"),
         })?;
@@ -739,7 +755,7 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
                             else if logs.iter().flatten().any(|op| matches!(op, proto::Op::Begin { .. })) { proto::State::StageBegun }
                             else { proto::State::Untouched };
                 let f = proto::Fault { code: "verify-failed", detail: msg.clone(), stage, block_addr: None, status: None, state };
-                let header = report_header(&name, &data, model, d, &img, &stages, Some(&f));
+                let header = report_header(&name, &data, model, (d.vid, d.pid, d.bcd), &img, &stages, Some(&f));
                 let mut j = journal_read().unwrap_or(json!({}));
                 if let Some(p) = write_trace(&header, &msg) {
                     j["trace"] = json!(p);
@@ -767,7 +783,7 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
             let mut j = journal_read().unwrap_or(json!({}));
             j["state"] = json!("failed"); j["error"] = json!(e.clone());
             if let Some(f) = &fault { j["fault"] = f.json(); }
-            let header = report_header(&name, &data, model, d, &img, &stages, fault.as_ref());
+            let header = report_header(&name, &data, model, (d.vid, d.pid, d.bcd), &img, &stages, fault.as_ref());
             if let Some(p) = write_trace(&header, &e) {
                 j["trace"] = json!(p.clone());
                 line(json!({"event":"trace","path":p}));
@@ -784,9 +800,9 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
 
 /// The top of a trace file: everything a bug report needs besides the packets (what was being written, to which model, and why it stopped).
 /// Contains no personal data: no serial number, no user name, no paths other than the firmware file's name.
-fn report_header(name: &str, data: &[u8], model: &known::Model, d: &usb::Found, img: &image::Image, stages: &[proto::PlanStage], fault: Option<&proto::Fault>) -> String {
+fn report_header(name: &str, data: &[u8], model: &known::Model, (vid, pid, bcd): (u16, u16, u16), img: &image::Image, stages: &[proto::PlanStage], fault: Option<&proto::Fault>) -> String {
     let mut h = format!("# file: {name}\n# image sha256: {}\n# model: {} ({}) {:04x}:{:04x}, USB-reported firmware {}\n# update: {} -> {}.{}.{}, platform {}\n",
-        image::hex(&image::sha256(data)), model.name, model.code, d.vid, d.pid, usb::bcd_version(d.bcd), usb::bcd_version(d.bcd), img.major, img.minor, img.build, std::env::consts::OS);
+        image::hex(&image::sha256(data)), model.name, model.code, vid, pid, usb::bcd_version(bcd), usb::bcd_version(bcd), img.major, img.minor, img.build, std::env::consts::OS);
     for s in stages { h.push_str(&format!("# plan: stage {} addr 0x{:08x} {} bytes version {}.{}.{}\n", s.stage, s.addr, s.len, s.ver.0, s.ver.1, s.ver.2)); }
     if let Some(f) = fault {
         h.push_str(&format!("# fault: {} (stage {:?}, block {:?}, status {:?})\n# controller state: {}\n# advice: {}\n", f.code, f.stage, f.block_addr.map(|a| format!("0x{a:08x}")), f.status, f.state.text(), f.advice()));
@@ -796,8 +812,12 @@ fn report_header(name: &str, data: &[u8], model: &known::Model, d: &usb::Found, 
 
 /// Saves every packet of the failed update to a text file next to the journal, so what happened can be compared with the
 /// official app's traffic. Returns the file's path, or None if it could not be written.
+fn trace_prefix(header: &str, error: &str) -> String {
+    format!("# XPadZap {VERSION} packet trace\n{header}# error: {error}\n# '>' host to controller, '<' controller to host, '#' note; time in seconds since the update started\n")
+}
+
 fn write_trace(header: &str, error: &str) -> Option<String> {
-    let mut text = format!("# XPadZap {VERSION} packet trace\n{header}# error: {error}\n# '>' host to controller, '<' controller to host, '#' note; time in seconds since the update started\n");
+    let mut text = trace_prefix(header, error);
     text.push_str(&proto::trace_text());
     save_diagnostic("xpadzap-trace", &text)
 }

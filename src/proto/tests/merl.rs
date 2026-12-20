@@ -4,6 +4,8 @@
 use super::*;
 use std::{cell::RefCell, rc::Rc};
 
+mod recovery_replay;
+
 const ID: Option<(u16, u16)> = Some((0x045e, 0x0b12));
 const OLD: (u16, u16, u32) = (5, 9, 2709);
 const NEW: (u16, u16, u32) = (5, 23, 6);
@@ -14,7 +16,7 @@ const START: [(u16, u16, u32); 3] = [OLD, OLD_4, OLD];
 const FINISH: [(u16, u16, u32); 3] = [NEW, NEW_4, NEW];
 
 // Test-only substitute for the private image. Real digest checks run below.
-fn fixtures() -> Plan<'static> {
+pub(in crate::proto) fn fixtures() -> Plan<'static> {
     static MAIN: [u8; 0x22000] = [2; 0x22000];
     static FOUR: [u8; 0x7e000] = [4; 0x7e000];
     static THREE: [u8; 0x7e000] = [3; 0x7e000];
@@ -33,13 +35,16 @@ struct Scenario {
     old_reply: Option<Vec<u8>>,
     busy: Option<u32>,
     restart_four: bool,
+    zero_on_four_restart: bool,
     restart_three: u32,
+    restart_deferred_main: bool,
     lose_four_after_three: bool,
     lose_commit_ack: Option<u32>,
     interrupt: Option<(u32, bool)>, // false: torn programming, true: stored but no ACK
     damage_block: Option<u32>,
     fail_reset: Option<u32>,
     fail_query_after_four: Option<u8>,
+    lose_sixth_hash: Option<u32>,
     change_after_query: Option<(u32, u32)>, // query ordinal, component to change
     queries: u32,
     commits: Vec<u32>,
@@ -108,6 +113,11 @@ impl Link for Wire<'_> {
                 4
             } else if stage == 4 && sc.restart_four {
                 sc.restart_four = false;
+                // PR #1's first trace: no block or commit before the next scan.
+                if sc.zero_on_four_restart { d.ver.insert(3, ZERO); }
+                3
+            } else if stage == 2 && sc.restart_deferred_main && sc.commits == [4, 3] {
+                sc.restart_deferred_main = false;
                 3
             } else if stage == 3 && sc.restart_three > 0 {
                 sc.restart_three -= 1;
@@ -120,6 +130,10 @@ impl Link for Wire<'_> {
             let addr = u32::from_le_bytes(p[5..9].try_into().unwrap());
             assert_eq!(p[9..13], 4096u32.to_le_bytes());
             assert!(addr % 4096 == 0 && (st.addr..st.addr + st.len).contains(&addr));
+            if sc.lose_sixth_hash == Some(id) && addr == st.addr + 5 * 4096 {
+                sc.lose_sixth_hash = None;
+                return Err("simulated loss at sixth hash".into());
+            }
         }
         if cmd == Some(5) {
             let mut d = self.pad.dev.borrow_mut();
@@ -207,7 +221,122 @@ fn busy_main_restarts_and_all_versions_are_read_back_together() {
 }
 
 #[test]
-fn every_series_session_requires_its_own_usb_descriptor_matching_stage_two() {
+fn busy_main_then_restart_four_can_expose_zero_three_before_any_data() {
+    let _g = guard();
+    let stages = fixtures();
+    let pad = Pad::new(&stages);
+    pad.scenario.borrow_mut().restart_four = true;
+    pad.scenario.borrow_mut().zero_on_four_restart = true;
+    let sessions = run_update_approved(|n| {
+        if n == 1 {
+            let d = pad.dev.borrow();
+            assert_eq!([d.ver[&2], d.ver[&4], d.ver[&3]], [OLD, OLD_4, ZERO]);
+            assert_eq!(d.written, 0);
+            assert!(pad.scenario.borrow().commits.is_empty());
+        }
+        Ok(pad.open())
+    }, &stages, ID, &START, &mut |_| {}).unwrap();
+    assert_eq!(pad.scenario.borrow().attempts, [2, 4, 2, 4, 3, 2]);
+    assert_eq!(sessions.last().unwrap(), &[Op::Info, Op::Query(2), Op::Query(4), Op::Query(3), Op::Reset(7)]);
+    pad.check_complete();
+}
+
+#[test]
+fn zero_three_continuation_requires_busy_main_and_stable_readback() {
+    let _g = guard();
+    let stages = fixtures();
+    for cause in ["accepted-main", "changed-three", "lost-return", "busy-four", "wrong-bcd"] {
+        let pad = Pad::new(&stages);
+        pad.scenario.borrow_mut().restart_four = true;
+        pad.scenario.borrow_mut().zero_on_four_restart = true;
+        let result = run_update_approved(|n| {
+            let mut wire = pad.open();
+            if n == 1 {
+                let mut sc = pad.scenario.borrow_mut();
+                match cause {
+                    "accepted-main" => sc.accept_main = true,
+                    "changed-three" => sc.change_after_query = Some((sc.queries + 3, 3)),
+                    "lost-return" => return Err("lost after BEGIN 4".into()),
+                    "busy-four" => sc.busy = Some(4),
+                    "wrong-bcd" => wire.bcd = Some(0x0517),
+                    _ => unreachable!(),
+                }
+            }
+            Ok(wire)
+        }, &stages, ID, &START, &mut |_| {});
+        assert!(result.is_err(), "{cause}");
+        let f = last_fault().unwrap();
+        assert_eq!(f.state, State::StageBegun, "{cause}");
+        let attempts: &[u32] = match cause {
+            "accepted-main" => &[2, 4, 2], "busy-four" => &[2, 4, 2, 4], _ => &[2, 4],
+        };
+        assert_eq!(pad.scenario.borrow().attempts, attempts, "{cause}");
+        assert_eq!(pad.dev.borrow().written, 0);
+        assert!(pad.scenario.borrow().commits.is_empty());
+    }
+}
+
+#[test]
+fn four_restart_after_main_commit_cannot_authorize_zero_three() {
+    let _g = guard();
+    let stages = fixtures();
+    let pad = Pad::new(&stages);
+    pad.scenario.borrow_mut().accept_main = true;
+    pad.scenario.borrow_mut().restart_four = true;
+    pad.scenario.borrow_mut().zero_on_four_restart = true;
+    assert!(pad.update().is_err());
+    let f = last_fault().unwrap();
+    assert_eq!((f.code, f.stage), ("inconsistent-stages", Some(3)));
+    assert_eq!(pad.scenario.borrow().attempts, [2, 4]);
+    assert_eq!(pad.scenario.borrow().commits, [2]);
+}
+
+#[test]
+fn usb_can_report_523_after_both_shared_commits_before_deferred_main() {
+    let _g = guard();
+    let stages = fixtures();
+    for restart in [false, true] {
+        let pad = Pad::new(&stages);
+        pad.scenario.borrow_mut().restart_deferred_main = restart;
+        run_update_approved(|_| {
+            let mut wire = pad.open();
+            if pad.scenario.borrow().commits == [4, 3] {
+                assert_eq!(pad.dev.borrow().ver[&2], OLD);
+                wire.bcd = Some(0x0517);
+            }
+            Ok(wire)
+        }, &stages, ID, &START, &mut |_| {}).unwrap();
+        pad.check_complete();
+    }
+    // A later process seeing the same tuple has no authority to finish it.
+    assert!(series::approve(ID, &stages, &[OLD, NEW_4, NEW]).is_err());
+}
+
+#[test]
+fn usb_descriptor_cannot_jump_early_revert_or_change_on_restart_only() {
+    let _g = guard();
+    let stages = fixtures();
+    for (descriptors, attempts) in [
+        (vec![0x0517], vec![]),
+        (vec![0x0509, 0x0517], vec![2, 4]),
+        (vec![0x0509, 0x0509, 0x0517, 0x0509], vec![2, 4, 3, 2]),
+        (vec![0x0509, 0x0509, 0x0509, 0x0517], vec![2, 4, 3, 2]),
+    ] {
+        let pad = Pad::new(&stages);
+        pad.scenario.borrow_mut().restart_deferred_main = true;
+        let r = run_update_approved(|n| {
+            let mut wire = pad.open();
+            wire.bcd = Some(descriptors[n]);
+            Ok(wire)
+        }, &stages, ID, &START, &mut |_| {});
+        assert!(r.unwrap_err().contains("USB firmware"));
+        assert_eq!(pad.scenario.borrow().attempts, attempts);
+        assert_eq!(pad.dev.borrow().ver[&2], OLD);
+    }
+}
+
+#[test]
+fn every_series_session_requires_a_known_usb_descriptor() {
     let _g = guard();
     let stages = fixtures();
     for (restart_only, at, attempts) in [
@@ -225,7 +354,8 @@ fn every_series_session_requires_its_own_usb_descriptor_matching_stage_two() {
             assert!(r.unwrap_err().contains("USB firmware"));
             let f = last_fault().unwrap();
             assert_eq!((f.code, f.stage), ("inconsistent-stages", Some(2)));
-            assert_eq!(f.state == State::Untouched, at == 0 || restart_only);
+            assert_eq!(f.state == State::Untouched, at == 0);
+            if restart_only { assert_eq!(f.state, State::StageBegun); }
             assert_eq!(pad.scenario.borrow().attempts, attempts);
             assert_eq!(pad.dev.borrow().resets as usize, at);
         }
@@ -572,7 +702,7 @@ fn changed_snapshot_before_either_begin_stops_even_if_another_stage_changed() {
 fn only_acknowledged_commits_can_advance_the_snapshot_on_restart() {
     let _g = guard();
     let stages = fixtures();
-    for (restart_only, stage, value) in [(true, 4, NEW_4), (true, 3, ZERO), (false, 2, NEW), (false, 3, NEW), (false, 3, (5, 24, 0))] {
+    for (restart_only, stage, value) in [(true, 4, NEW_4), (true, 3, NEW), (true, 3, (5, 9, 2710)), (false, 2, NEW), (false, 3, NEW), (false, 3, (5, 24, 0))] {
         let pad = Pad::new(&stages);
         pad.scenario.borrow_mut().restart_four = restart_only;
         let r = run_update_approved(|n| {
@@ -583,7 +713,7 @@ fn only_acknowledged_commits_can_advance_the_snapshot_on_restart() {
         let fault = last_fault().unwrap();
         assert_eq!((fault.code, fault.stage), ("inconsistent-stages", Some(stage)));
         if restart_only {
-            assert_eq!(fault.state, State::Untouched);
+            assert_eq!(fault.state, State::StageBegun);
         } else if stage == 2 {
             // Fail on the first observed inconsistency, before reading back 4.
             assert_eq!(fault.state, State::StageCommitted);
@@ -727,9 +857,17 @@ fn real_image_interrupt_every_transmitted_block_and_stop() {
     reference.check_complete();
     let blocks = reference.dev.borrow().written;
     assert_eq!(blocks, 227);
-    for n in 1..=blocks {
+    let continued = Pad::new(&stages);
+    continued.scenario.borrow_mut().restart_four = true;
+    continued.scenario.borrow_mut().zero_on_four_restart = true;
+    continued.update().unwrap();
+    continued.check_complete();
+    assert_eq!(continued.dev.borrow().written, blocks);
+    for (n, restarted) in (1..=blocks).flat_map(|n| [(n, false), (n, true)]) {
         for after in [false, true] {
             let pad = Pad::new(&stages);
+            pad.scenario.borrow_mut().restart_four = restarted;
+            pad.scenario.borrow_mut().zero_on_four_restart = restarted;
             pad.scenario.borrow_mut().interrupt = Some((n, after));
             assert!(pad.update().unwrap_err().contains("simulated disconnect"));
             let fault = last_fault().unwrap();
@@ -741,10 +879,10 @@ fn real_image_interrupt_every_transmitted_block_and_stop() {
             assert!(d.memory.contains_key(&fault.block_addr.unwrap()));
             // A torn block can leave all old versions visible. A fresh version
             // read alone cannot authorize recovery from this interruption.
-            assert_eq!(d.resets as usize, pad.scenario.borrow().commits.len());
+            assert_eq!(d.resets as usize, pad.scenario.borrow().commits.len() + usize::from(restarted));
         }
     }
-    eprintln!("MERL: {blocks} data blocks, {} simulated interruptions stopped without automatic recovery", blocks * 2);
+    eprintln!("MERL: {blocks} data blocks, {} simulated interruptions stopped without automatic recovery (with and without BEGIN 4 restart)", blocks * 4);
     // The header can be changed without changing any component metadata.
     for index in [16, data.len() - 1] {
         data[index] ^= 1;
