@@ -89,6 +89,26 @@ pub fn files(c: &Catalogue) -> Vec<(String, NameInfo)> {
     out
 }
 
+/// A filename describes the image, not the list of compatible devices. In
+/// pc_ga, scufmerl (2E95_0504) also references a MERL_045E_0B12 image.
+/// Never infer that this is an offer for Microsoft's Series controller.
+/// Keep `files` for the unfiltered catalogue listing and bulk download.
+pub fn for_model(c: &Catalogue, model: &crate::known::Model) -> Vec<(String, NameInfo)> {
+    let id = format!("045E_{:04X}", model.pid);
+    let mut out = Vec::new();
+    for d in &c.d {
+        if !d.id.eq_ignore_ascii_case(&id) || !d.name.eq_ignore_ascii_case(model.code) { continue; }
+        for f in &d.f {
+            if !file_name_ok(&f.p) || crate::image::expected_sha256_from_name(&f.p).is_none() { continue; }
+            let Some(i) = parse_name(&f.p) else { continue };
+            if (i.vid, i.pid) == (0x045e, model.pid) && i.code == model.code {
+                out.push((f.p.clone(), i));
+            }
+        }
+    }
+    out
+}
+
 pub fn url_for(c: &Catalogue, file: &str) -> String { format!("{}{}", c.p, file) }
 
 /// Asks Microsoft for the current catalogue (follows the short link's redirect). Returns the raw text and the parsed catalogue.
@@ -143,6 +163,18 @@ mod tests {
         assert!(f.iter().any(|(_, i)| i.code == "ORRE" && i.pid == 0x0b17));
         assert_eq!(f.len(), 10, "dura appears twice with one file");
     }
+    #[test]
+    fn attribution_requires_both_the_parent_and_the_file_to_match() {
+        let mut c = parse(REAL).unwrap();
+        let model = crate::known::model_for_pid(0x0b12).unwrap();
+        let offered = for_model(&c, model);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].0, model.fws[0].file);
+        let merl = c.d.iter_mut().find(|d| d.name == "merl").unwrap();
+        merl.id = "2E95_0504".into();
+        assert!(for_model(&c, model).is_empty());
+    }
+
     #[test]
     fn fetch_follows_the_short_link_redirect() {
         use std::io::{Read, Write};

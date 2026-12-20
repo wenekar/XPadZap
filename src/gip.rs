@@ -5,12 +5,13 @@
 //!     [cmd] [flags] [seq] [length varint] [offset varint]      (data follows, 58 bytes per packet)
 //! flags: 0xf0 first chunk (offset field = TOTAL length), 0xa0 middle, 0xb0 last chunk of a window.
 //! The device paces the transfer with ACK packets that open a "window" of bytes:
-//!     01 20 <seq> 09 00 <cmd> 20 <received u16> <window u16>
+//!     01 20 <seq> 09 00 <cmd> 20 <received u16> 00 00 <window u16>
 //! Observed: after the first chunk the device opens a 512-byte window; the final window is the remainder.
 //! Varints are 7-bit little-endian with the high bit as continuation; to keep the header at 6 bytes the
 //! length is padded to two bytes (0x80|n, 0x00) when the offset needs only one.
 
 pub const CHUNK_DATA: usize = 58;
+pub const MAX_WINDOW: usize = 512;
 
 pub const FLAG_FIRST: u8 = 0xf0;
 pub const FLAG_MID: u8 = 0xa0;
@@ -62,9 +63,8 @@ pub fn window_chunks(cmd: u8, seq: u8, payload: &[u8], offset: usize, window: us
 pub struct Ack { pub cmd: u8, pub seq: u8, pub received: u16, pub window: u16 }
 
 pub fn parse_ack(p: &[u8]) -> Option<Ack> {
-    if p.len() == 13 && p[0] == 0x01 && p[3] == 0x09 {
-        Some(Ack { cmd: p[5], seq: p[2], received: u16::from_le_bytes([p[7], p[8]]), window: u16::from_le_bytes([p[11], p[12]]) })
-    } else { None }
+    let &[0x01, 0x20, seq, 0x09, 0, cmd, 0x20, lo, hi, 0, 0, win_lo, win_hi] = p else { return None; };
+    Some(Ack { cmd, seq, received: u16::from_le_bytes([lo, hi]), window: u16::from_le_bytes([win_lo, win_hi]) })
 }
 
 #[cfg(test)]
@@ -85,7 +85,7 @@ mod tests {
         while let Some(line) = lines.next() {
             // build the next window from our encoder
             let pkts = if expect_first { vec![first_chunk(0x0c, 0xf1, &payload)] }
-                       else { window_chunks(0x0c, 0xf1, &payload, offset, 512) };
+                       else { window_chunks(0x0c, 0xf1, &payload, offset, MAX_WINDOW) };
             let mut got = pkts.iter();
             let mut cur = line.to_string();
             loop {
@@ -104,7 +104,10 @@ mod tests {
                         assert!(got.next().is_none(), "encoder produced more packets than the capture window");
                         let raw: Vec<u8> = (0..13).map(|i| u8::from_str_radix(&cur[2 + i * 2..4 + i * 2], 16).unwrap()).collect();
                         let ack = parse_ack(&raw).unwrap();
-                        offset = ack.received as usize;
+                        assert_eq!((ack.cmd, ack.seq), (0x0c, 0xf1));
+                        offset += pkts.iter().map(|p| p.len() - 6).sum::<usize>();
+                        assert_eq!(ack.received as usize, offset);
+                        assert_eq!(ack.window as usize, (payload.len() - offset).min(MAX_WINDOW));
                         expect_first = false;
                         acks += 1;
                         break;

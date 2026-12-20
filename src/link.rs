@@ -1,32 +1,54 @@
 //! The real USB connection to one controller (implements proto::Link).
 //! libusb is built in. On Linux the kernel `xpad` driver is detached when we claim the interface and
 //! re-attached automatically when the link is dropped.
-use crate::proto::Link;
+use crate::{proto::{Link, DISCONNECTED}, usb::Found};
 use rusb::{Context, Device, DeviceHandle, Direction, TransferType, UsbContext};
 use std::time::{Duration, Instant};
 
-/// Where a controller sits. The port path stays the same when it re-enumerates; the address changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Where { pub bus: u8, pub ports: Vec<u8>, pub address: u8 }
+pub struct UsbLink { h: DeviceHandle<Context>, ep_out: u8, ep_in: u8, bcd: u16 }
 
-pub struct UsbLink { h: DeviceHandle<Context>, ep_out: u8, ep_in: u8 }
-
-fn where_of(d: &Device<Context>) -> Where {
-    Where { bus: d.bus_number(), ports: d.port_numbers().unwrap_or_default(), address: d.address() }
+fn check_location(d: &Found) -> Result<(), String> {
+    if d.bus == 0 || d.address == 0 || d.ports.is_empty() || d.ports.contains(&0) {
+        return Err("cannot establish the controller's physical USB port".into());
+    }
+    Ok(())
 }
 
-fn same_port(a: &Where, b: &Where) -> bool { a.bus == b.bus && a.ports == b.ports && !a.ports.is_empty() }
-
-/// True when `cur` is a fresh enumeration of the controller that was at `prev`:
-/// it has gone away and come back, or it came back with a different USB address.
-pub fn is_new_session(prev: &Where, cur: &Where, gone: bool) -> bool { gone || cur.address != prev.address }
-
-fn find_all(ctx: &Context, vid: u16, pid: u16) -> Result<Vec<Device<Context>>, String> {
-    let mut v = Vec::new();
-    for d in ctx.devices().map_err(|e| format!("cannot list USB devices: {e}"))?.iter() {
-        if let Ok(desc) = d.device_descriptor() { if desc.vendor_id() == vid && desc.product_id() == pid { v.push(d); } }
+/// Only an observed restart can change the address and USB firmware descriptor.
+/// Never silently fall back to VID/PID if a previously readable serial disappears.
+fn check_identity(prev: &Found, cur: &Found, restarted: bool) -> Result<(), String> {
+    check_location(prev)?;
+    check_location(cur)?;
+    if (prev.vid, prev.pid) != (cur.vid, cur.pid) || prev.bus != cur.bus || prev.ports != cur.ports || prev.serial != cur.serial {
+        return Err("the controller's USB identity or physical port changed".into());
     }
-    Ok(v)
+    if !restarted && (prev.address != cur.address || prev.bcd != cur.bcd) {
+        return Err("the controller changed between discovery and opening the connection".into());
+    }
+    Ok(())
+}
+
+fn is_new_session(prev: &Found, address: u8, gone: bool) -> bool { gone || address != prev.address }
+
+/// Absence and an identity mismatch are different: only the former can establish a restart.
+fn find_controller(ctx: &Context, prev: &Found) -> Result<Option<Device<Context>>, String> {
+    check_location(prev)?;
+    let mut found = None;
+    for d in ctx.devices().map_err(|e| format!("cannot list USB devices: {e}"))?.iter() {
+        let here = d.bus_number() == prev.bus && d.port_numbers().ok().as_ref() == Some(&prev.ports);
+        let desc = match d.device_descriptor() {
+            Ok(desc) => desc,
+            Err(e) if here || (d.bus_number(), d.address()) == (prev.bus, prev.address) => return Err(format!("cannot check the controller identity: {e}")),
+            Err(_) => continue,
+        };
+        let matches = (desc.vendor_id(), desc.product_id()) == (prev.vid, prev.pid);
+        if here && !matches { return Err("a different device appeared on the controller's original USB port".into()); }
+        if matches {
+            if !here || found.is_some() { return Err("a matching controller was found outside the approved USB port or without a unique port path".into()); }
+            found = Some(d);
+        }
+    }
+    Ok(found)
 }
 
 /// The GIP interface (class ff/47/d0, alternate setting 0) and its interrupt OUT and IN endpoints.
@@ -69,108 +91,88 @@ fn holders_of(target: &str) -> Vec<String> {
 
 fn open_err(e: rusb::Error) -> String {
     match e {
-        rusb::Error::Access => "XPadZap is not allowed to open the controller (install the udev rule, or run with sudo).".into(),
+        rusb::Error::Access => "XPadZap is not allowed to open the controller (install the udev rule; do not run as root).".into(),
         other => format!("cannot open the controller: {other}"),
     }
 }
 
+// Enumeration, serial reads and endpoint setup can all block. Check the
+// sticky request immediately before the call that can detach the driver.
+pub(crate) fn claim_if_running<T>(defer_stop: bool, claim: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if !defer_stop && crate::proto::stop_requested() { return Err(crate::proto::STOP_BEFORE_CLAIM.into()); }
+    claim()
+}
+
 impl UsbLink {
-    fn open(d: &Device<Context>) -> Result<UsbLink, String> {
+    fn claim(d: &Device<Context>, h: DeviceHandle<Context>, bcd: u16, defer_stop: bool) -> Result<UsbLink, String> {
         let (iface, ep_out, ep_in) = endpoints(d)?;
-        let mut h = d.open().map_err(open_err)?;
-        let _ = h.set_auto_detach_kernel_driver(true); // not supported everywhere; claim below tells us if it matters
-        match h.claim_interface(iface) {
-            Ok(()) => {}
-            Err(rusb::Error::Busy) => match h.detach_kernel_driver(iface) {
-                Ok(()) => h.claim_interface(iface).map_err(|e| format!("cannot claim the controller: {e}"))?,
-                Err(_) => {
-                    // no kernel driver to release, so another program has the controller open
-                    let who = holders(d.bus_number(), d.address());
-                    return Err(if who.is_empty() { "another program is using the controller".into() }
-                               else { format!("another program is using the controller ({})", who.join(", ")) });
-                }
-            },
-            Err(e) => return Err(format!("cannot claim the controller: {e}")),
-        }
-        Ok(UsbLink { h, ep_out, ep_in })
-    }
-}
-
-/// Opens the controller for one session. The first call (`prev` = None) needs exactly one matching controller.
-/// Later calls wait for the controller to restart and come back on the same port.
-pub fn open_session(vid: u16, pid: u16, prev: Option<&Where>, wait: Duration) -> Result<(UsbLink, Where), String> {
-    let ctx = Context::new().map_err(|e| format!("cannot start USB: {e}"))?;
-    let prev = match prev {
-        None => {
-            let mut v = find_all(&ctx, vid, pid)?;
-            return match v.len() {
-                0 => Err("the controller is not connected".into()),
-                1 => { let d = v.remove(0); let w = where_of(&d); Ok((UsbLink::open(&d)?, w)) }
-                _ => Err("more than one matching controller is connected: unplug the others".into()),
-            };
-        }
-        Some(p) => p,
-    };
-    let deadline = Instant::now() + wait;
-    let (mut gone, mut last_err) = (false, String::new());
-    while Instant::now() < deadline {
-        let devs = find_all(&ctx, vid, pid)?;
-        // Without a known port the controller can only be recognised when it is the only one: never guess between two.
-        let devs = if prev.ports.is_empty() && devs.len() > 1 { Vec::new() } else { devs };
-        let here = devs.into_iter().find(|d| { let w = where_of(d); if prev.ports.is_empty() { true } else { same_port(prev, &w) } });
-        match here {
-            None => gone = true,
-            Some(d) => {
-                let w = where_of(&d);
-                if is_new_session(prev, &w, gone) {
-                    std::thread::sleep(Duration::from_millis(300)); // let the system finish configuring it
-                    match UsbLink::open(&d) { Ok(l) => return Ok((l, w)), Err(e) => last_err = e }
-                }
+        // Do not manually detach on a failed claim: that could leave the
+        // controller without its input driver even on a read-only probe.
+        h.set_auto_detach_kernel_driver(true).map_err(|e| format!("cannot arrange automatic driver reattachment: {e}"))?;
+        claim_if_running(defer_stop, || match h.claim_interface(iface) {
+            Ok(()) => Ok(()),
+            Err(rusb::Error::Busy) => {
+                let who = holders(d.bus_number(), d.address());
+                Err(if who.is_empty() { "the controller is busy".into() }
+                    else { format!("the controller is busy ({})", who.join(", ")) })
             }
-        }
-        std::thread::sleep(Duration::from_millis(200));
+            Err(e) => Err(format!("cannot claim the controller: {e}")),
+        })?;
+        Ok(UsbLink { h, ep_out, ep_in, bcd })
     }
-    Err(if last_err.is_empty() { "the controller did not come back after restarting".into() } else { format!("the controller came back but could not be opened: {last_err}") })
 }
 
-/// After the last restart: wait for the controller to reappear on its port and return the firmware version it reports ("5.23").
-pub fn wait_version(vid: u16, pid: u16, prev: &Where, wait: Duration) -> Result<String, String> {
+/// Check the identity again on the actual handle that will carry the conversation, before claiming it.
+pub fn open_session(expected: &Found, defer_stop: bool) -> Result<UsbLink, String> {
+    let ctx = Context::new().map_err(|e| format!("cannot start USB: {e}"))?;
+    let d = find_controller(&ctx, expected)?.ok_or("the controller is not connected")?;
+    let desc = d.device_descriptor().map_err(|e| format!("cannot check the controller identity: {e}"))?;
+    let h = d.open().map_err(open_err)?;
+    let current = Found::from_device(&d, &desc, Some(&h), true);
+    check_identity(expected, &current, false)?;
+    UsbLink::claim(&d, h, current.bcd, defer_stop)
+}
+
+/// Wait for a fresh enumeration on the approved port. When handing back to the OS,
+/// also require an input device belonging to this particular enumeration.
+pub fn wait_restart(prev: &Found, wait: Duration, require_input: bool, mut gone: bool) -> Result<Found, String> {
     let ctx = Context::new().map_err(|e| format!("cannot start USB: {e}"))?;
     let deadline = Instant::now() + wait;
-    let mut gone = false;
+    let mut error = "the controller did not come back after restarting".to_string();
     while Instant::now() < deadline {
-        let devs = find_all(&ctx, vid, pid)?;
-        match devs.into_iter().find(|d| prev.ports.is_empty() || same_port(prev, &where_of(d))) {
+        match find_controller(&ctx, prev)? {
             None => gone = true,
-            Some(d) => {
-                if is_new_session(prev, &where_of(&d), gone) {
-                    std::thread::sleep(Duration::from_millis(500));
-                    if let Ok(desc) = d.device_descriptor() {
-                        let v = desc.device_version();
-                        let bcd = ((v.major() as u16) << 8) | ((v.minor() as u16) << 4) | v.sub_minor() as u16;
-                        return Ok(crate::usb::bcd_version(bcd));
+            Some(d) if is_new_session(prev, d.address(), gone) => {
+                std::thread::sleep(Duration::from_millis(300)); // let the system finish configuring it
+                let desc = d.device_descriptor().map_err(|e| format!("cannot check the controller identity: {e}"))?;
+                match d.open() {
+                    Ok(h) => {
+                        let cur = Found::from_device(&d, &desc, Some(&h), true);
+                        check_identity(prev, &cur, true)?;
+                        if !require_input || input_ready(&cur) { return Ok(cur); }
+                        error = "the original controller returned on USB but its gamepad input did not return".into();
                     }
+                    Err(e) => error = open_err(e),
                 }
             }
+            Some(_) => {}
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err("the controller did not reappear after its final restart".into())
+    Err(error)
 }
 
 impl Link for UsbLink {
+    fn usb_bcd(&self) -> Option<u16> { Some(self.bcd) }
     fn real_time(&self) -> bool { true }
     fn send(&mut self, pkt: &[u8]) -> Result<(), String> {
-        for attempt in 0..2 {
-            match self.h.write_interrupt(self.ep_out, pkt, Duration::from_secs(2)) {
-                Ok(n) if n == pkt.len() => return Ok(()),
-                Ok(n) => return Err(format!("USB write was cut short ({n} of {} bytes)", pkt.len())),
-                // a stalled endpoint is cleared once, as the Windows driver does on its own
-                Err(rusb::Error::Pipe) if attempt == 0 => { let _ = self.h.clear_halt(self.ep_out); }
-                Err(e) => return Err(format!("USB write failed: {e}")),
-            }
+        // An OUT stall is not permission to repeat a firmware command, ACK or RESET.
+        match self.h.write_interrupt(self.ep_out, pkt, Duration::from_secs(2)) {
+            Ok(n) if n == pkt.len() => Ok(()),
+            Ok(n) => Err(format!("USB write was cut short ({n} of {} bytes)", pkt.len())),
+            Err(rusb::Error::NoDevice) => Err(DISCONNECTED.into()),
+            Err(e) => Err(format!("USB write failed: {e}")),
         }
-        Err("USB write failed: endpoint stalled".into())
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
         let mut buf = [0u8; 512];
@@ -178,6 +180,7 @@ impl Link for UsbLink {
             match self.h.read_interrupt(self.ep_in, &mut buf, timeout.max(Duration::from_millis(1))) {
                 Ok(n) => return Ok(Some(buf[..n].to_vec())),
                 Err(rusb::Error::Timeout) => return Ok(None),
+                Err(rusb::Error::NoDevice) => return Err(DISCONNECTED.into()),
                 Err(rusb::Error::Pipe) if attempt == 0 => { let _ = self.h.clear_halt(self.ep_in); }
                 Err(e) => return Err(format!("USB read failed: {e}")),
             }
@@ -189,7 +192,10 @@ impl Link for UsbLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn w(addr: u8) -> Where { Where { bus: 1, ports: vec![2], address: addr } }
+    pub(super) fn controller(address: u8) -> Found {
+        Found { bus: 1, ports: vec![2], address, vid: 0x045e, pid: 0x0b12, bcd: 0x0509,
+            product: None, readable: true, serial: Some("test-a".into()) }
+    }
     #[test]
     fn spots_a_system_with_no_xbox_driver() {
         let t = std::env::temp_dir().join(format!("xpz-drv-{}", std::process::id()));
@@ -204,25 +210,61 @@ mod tests {
     }
     #[test]
     fn new_session_detection() {
-        assert!(!is_new_session(&w(5), &w(5), false)); // still the old device (reset not done yet)
-        assert!(is_new_session(&w(5), &w(6), false));  // came back with a new address
-        assert!(is_new_session(&w(5), &w(5), true));   // went away and returned (address reused)
+        assert!(!is_new_session(&controller(5), 5, false)); // still the old device
+        assert!(is_new_session(&controller(5), 6, false));  // new address
+        assert!(is_new_session(&controller(5), 5, true));   // address reused after disappearance
     }
     #[test]
     fn finds_the_program_holding_a_file_open() {
-        let path = std::env::temp_dir().join("xpadzap-holder-test");
-        let _f = std::fs::File::create(&path).unwrap();
-        let who = holders_of(&path.to_string_lossy());
-        assert!(!who.is_empty(), "this process holds the file open, so it must be listed");
-        drop(_f);
-        assert!(holders_of(&path.to_string_lossy()).is_empty());
-        let _ = std::fs::remove_file(&path);
+        // A concurrently spawned test child can inherit the descriptor until exec.
+        crate::tests::isolated(&["holder"], |_| {
+            let path = std::env::temp_dir().join(format!("xpadzap-holder-{}", std::process::id()));
+            let f = std::fs::File::create_new(&path).unwrap();
+            let who = holders_of(&path.to_string_lossy());
+            assert!(!who.is_empty(), "this process holds the file open, so it must be listed");
+            drop(f);
+            assert!(holders_of(&path.to_string_lossy()).is_empty());
+            std::fs::remove_file(path).unwrap();
+        });
     }
     #[test]
-    fn same_port_needs_a_port_path() {
-        assert!(same_port(&w(5), &w(9)));
-        let root = Where { bus: 1, ports: vec![], address: 3 };
-        assert!(!same_port(&root, &root));
+    fn claim_if_running_honors_a_stop_after_identity_validation() {
+        crate::tests::isolated(&["before claim"], |_| {
+            check_identity(&controller(5), &controller(5), false).unwrap();
+            crate::proto::STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+            let result = claim_if_running::<()>(false, || panic!("must not detach"));
+            assert_eq!(result.unwrap_err(), crate::proto::STOP_BEFORE_CLAIM);
+            assert!(claim_if_running(true, || Ok(())).is_ok());
+            assert!(crate::proto::stop_requested());
+        });
+    }
+    #[test]
+    fn check_identity_binds_claim_and_restarts_to_one_controller() {
+        let original = controller(5);
+        assert!(check_identity(&original, &controller(5), false).is_ok());
+        assert!(check_identity(&original, &controller(9), false).is_err());
+        let upgraded = Found { bcd: 0x0517, ..controller(5) };
+        assert!(check_identity(&original, &upgraded, false).is_err());
+        assert!(check_identity(&original, &upgraded, true).is_ok());
+        assert!(check_identity(&original, &controller(9), true).is_ok());
+        for changed in [
+            Found { bus: 2, ..controller(5) },
+            Found { ports: vec![2, 1], ..controller(5) },
+            Found { ports: vec![], ..controller(5) },
+            Found { pid: 0x02ea, ..controller(5) },
+            Found { serial: Some("test-b".into()), ..controller(5) },
+            Found { serial: None, ..controller(5) },
+        ] {
+            for restarted in [false, true] {
+                let error = check_identity(&original, &changed, restarted).unwrap_err();
+                assert!(!error.contains("test-a") && !error.contains("test-b"));
+            }
+        }
+        let unknown = Found { ports: vec![], ..controller(5) };
+        assert!(check_identity(&unknown, &unknown, true).is_err());
+        // Read-only diagnostics can still match topology when no serial is available.
+        let no_serial = Found { serial: None, ..controller(5) };
+        assert!(check_identity(&no_serial, &Found { serial: None, ..controller(9) }, true).is_ok());
     }
 }
 
@@ -253,7 +295,7 @@ fn driver_state_at(root: &std::path::Path, vid: u16, pid: u16) -> Vec<IfaceState
             let gip = read_trim(&p.join("bInterfaceClass")) == "ff" && read_trim(&p.join("bInterfaceSubClass")) == "47" && read_trim(&p.join("bInterfaceProtocol")) == "d0";
             let driver = std::fs::read_link(p.join("driver")).ok().and_then(|l| l.file_name().map(|n| n.to_string_lossy().to_string()));
             // the game controller (evdev) the system made for this interface, if any: <iface>/input/inputN/eventM
-            let input = std::fs::read_dir(p.join("input")).map(|rd| rd.flatten().any(|n| std::fs::read_dir(n.path()).map(|r| r.flatten().any(|e| e.file_name().to_string_lossy().starts_with("event"))).unwrap_or(false))).unwrap_or(false);
+            let input = std::fs::read_dir(p.join("input")).map(|rd| rd.flatten().any(|n| gamepad_event(&n.path(), vid, pid))).unwrap_or(false);
             out.push(IfaceState { name: i.clone(), gip, driver, input, bus, address });
         }
     }
@@ -271,31 +313,45 @@ pub fn xbox_driver_present_at(sys: &std::path::Path) -> bool {
 }
 pub fn xbox_driver_present() -> bool { xbox_driver_present_at(std::path::Path::new("/sys")) }
 
-/// True when the system has made a game controller (input device) for the controller's data interface.
-pub fn input_ready(vid: u16, pid: u16) -> bool {
-    let st = driver_state(vid, pid);
-    st.iter().any(|i| i.gip && i.driver.is_some() && i.input) || class_input_ready_at(std::path::Path::new("/sys/class/input"), vid, pid)
+// Linux prints these masks as space-separated hexadecimal longs, high
+// word first. Require the same BTN_SOUTH and ABS_X as the evdev tester.
+fn capability(mask: &str, bit: usize) -> bool {
+    let bits = usize::BITS as usize;
+    mask.split_whitespace().rev().nth(bit / bits)
+        .and_then(|word| usize::from_str_radix(word, 16).ok())
+        .is_some_and(|word| word & (1usize << (bit % bits)) != 0)
 }
 
-/// The same question answered from /sys/class/input: some input device carries this vendor and product id.
-/// The xone driver (Bazzite, some Arch and Nobara setups) puts its controller on its own bus instead of under the USB interface, so the check above cannot see it.
-fn class_input_ready_at(root: &std::path::Path, vid: u16, pid: u16) -> bool {
-    let (v, p) = (format!("{vid:04x}"), format!("{pid:04x}"));
-    let Ok(rd) = std::fs::read_dir(root) else { return false };
-    rd.flatten().any(|e| {
-        let n = e.file_name().to_string_lossy().to_string();
-        n.starts_with("input") && read_trim(&e.path().join("id/vendor")).eq_ignore_ascii_case(&v) && read_trim(&e.path().join("id/product")).eq_ignore_ascii_case(&p)
+pub(crate) fn gamepad_event(input: &std::path::Path, vid: u16, pid: u16) -> bool {
+    if !read_trim(&input.join("id/vendor")).eq_ignore_ascii_case(&format!("{vid:04x}"))
+        || !read_trim(&input.join("id/product")).eq_ignore_ascii_case(&format!("{pid:04x}"))
+        || !capability(&read_trim(&input.join("capabilities/key")), 0x130)
+        || !capability(&read_trim(&input.join("capabilities/abs")), 0) { return false; }
+    let Ok(rd) = std::fs::read_dir(input) else { return false };
+    rd.flatten().any(|e| e.file_name().to_string_lossy().strip_prefix("event")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+fn input_ready(d: &Found) -> bool {
+    input_ready_at(std::path::Path::new("/sys/bus/usb/devices"), std::path::Path::new("/sys/class/input"), d)
+}
+
+fn input_ready_at(usb: &std::path::Path, input: &std::path::Path, d: &Found) -> bool {
+    if check_location(d).is_err() { return false; }
+    let ports = d.ports.iter().map(u8::to_string).collect::<Vec<_>>().join(".");
+    let prefix = format!("{}-{ports}:", d.bus);
+    driver_state_at(usb, d.vid, d.pid).iter().any(|i| {
+        if !i.gip || i.driver.is_none() || i.bus != d.bus || i.address != d.address || !i.name.starts_with(&prefix) { return false; }
+        if i.input { return true; }
+        // Drivers such as xone can put input on a child bus. Its sysfs ancestry
+        // must still prove the relationship; a VID/PID match alone is not enough.
+        let Ok(iface) = usb.join(&i.name).canonicalize() else { return false };
+        let Ok(rd) = std::fs::read_dir(input) else { return false };
+        rd.flatten().any(|e| {
+            let Ok(path) = e.path().canonicalize() else { return false };
+            e.file_name().to_string_lossy().starts_with("input") && path.starts_with(&iface) && gamepad_event(&path, d.vid, d.pid)
+        })
     })
-}
-
-/// Waits until `input_ready`, at most `max`.
-pub fn wait_input(vid: u16, pid: u16, max: Duration) -> bool {
-    let end = Instant::now() + max;
-    while Instant::now() < end {
-        if input_ready(vid, pid) { return true; }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    input_ready(vid, pid)
 }
 
 #[cfg(test)]
@@ -317,23 +373,51 @@ mod sysfs_tests {
         assert_eq!(st.len(), 1);
         assert!(st[0].gip && st[0].driver.as_deref() == Some("xpad") && !st[0].input && st[0].bus == 1 && st[0].address == 7);
         // the system makes the game controller
-        std::fs::create_dir_all(i0.join("input/input23/event9")).unwrap();
+        let pad = i0.join("input/input23");
+        std::fs::create_dir_all(pad.join("event9")).unwrap();
+        w(&pad.join("id/vendor"), "045e"); w(&pad.join("id/product"), "0b12");
+        assert!(!input_ready_at(&root, &root.join("class"), &tests::controller(7)));
+        w(&pad.join("capabilities/key"), "1000000000000 0 0 0 0");
+        assert!(!input_ready_at(&root, &root.join("class"), &tests::controller(7)));
+        w(&pad.join("capabilities/abs"), "3");
         assert!(driver_state_at(&root, 0x045e, 0x0b12)[0].input);
+        let class = root.join("class");
+        assert!(input_ready_at(&root, &class, &tests::controller(7)));
+        assert!(!input_ready_at(&root, &class, &tests::controller(8)));
+        assert!(!input_ready_at(&root, &class, &Found { ports: vec![2, 1], ..tests::controller(7) }));
         // another model is not picked up
         assert!(driver_state_at(&root, 0x045e, 0x02ea).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn finds_a_controller_made_by_another_driver_in_class_input() {
+    fn input_ready_requires_an_event_under_the_returned_usb_interface() {
         let root = std::env::temp_dir().join(format!("xpz-classinput-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        assert!(!class_input_ready_at(&root, 0x045e, 0x0b12));   // folder missing
-        w(&root.join("input3/id/vendor"), "045e\n"); w(&root.join("input3/id/product"), "028e\n");   // Steam's virtual pad: a different product
-        assert!(!class_input_ready_at(&root, 0x045e, 0x0b12));
-        w(&root.join("input9/id/vendor"), "045E\n"); w(&root.join("input9/id/product"), "0b12\n");   // xone / xpadneo style node
-        assert!(class_input_ready_at(&root, 0x045e, 0x0b12));
-        assert!(!class_input_ready_at(&root, 0x045e, 0x02ea));
+        let d = Found { ports: vec![2, 3], ..tests::controller(7) };
+        let dev = root.join("1-2.3");
+        w(&dev.join("idVendor"), "045e"); w(&dev.join("idProduct"), "0b12");
+        w(&dev.join("busnum"), "1"); w(&dev.join("devnum"), "7");
+        let iface = root.join("1-2.3:1.0");
+        w(&iface.join("bInterfaceClass"), "ff"); w(&iface.join("bInterfaceSubClass"), "47"); w(&iface.join("bInterfaceProtocol"), "d0");
+        std::os::unix::fs::symlink(root.join("drivers/xone"), iface.join("driver")).unwrap();
+        let class = root.join("class");
+        let other = class.join("input3");
+        w(&other.join("id/vendor"), "045e"); w(&other.join("id/product"), "0b12");
+        std::fs::create_dir_all(other.join("event3")).unwrap();
+        assert!(!input_ready_at(&root, &class, &d)); // same model, unrelated device
+        let xone = iface.join("gip/input/input9");
+        w(&xone.join("id/vendor"), "045E"); w(&xone.join("id/product"), "0b12");
+        std::os::unix::fs::symlink(&xone, class.join("input9")).unwrap();
+        assert!(!input_ready_at(&root, &class, &d)); // not yet an input event device
+        std::fs::create_dir_all(xone.join("event9")).unwrap();
+        w(&xone.join("capabilities/abs"), "1");
+        w(&xone.join("capabilities/key"), "2000000000000 0 0 0 0");
+        assert!(!input_ready_at(&root, &class, &d));
+        w(&xone.join("capabilities/key"), "3000000000000 0 0 0 0");
+        assert!(input_ready_at(&root, &class, &d));
+        std::fs::remove_file(iface.join("driver")).unwrap();
+        assert!(!input_ready_at(&root, &class, &d));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -5,8 +5,7 @@ pub const BASE: &str = "https://xbaccessories-bhf7bsbfgxdpbrg4.b02.azurefd.net/a
 pub enum Level {
     /// The update protocol was captured on this model.
     Verified,
-    /// An upgrade has worked on this model once (one controller, one run) but nothing more. Treated like Unverified for
-    /// safety (Safe Check and typed confirmation first); it is only worded differently.
+    /// An upgrade worked once on a previously disrupted controller, not on a healthy older release.
     Limited,
     /// Same image container and flash layout as a verified model, but never captured.
     Unverified,
@@ -27,7 +26,6 @@ pub const MODELS: &[Model] = &[
     ] },
     Model { code: "MERL", pid: 0x0b12, name: "Xbox Series X|S controller (model 1914)", level: Level::Limited, downgrade: false, fws: &[
         Fw { file: "MERL_045E_0B12_v_5_23_6_0_h_jC-y7nRWRtQCHQCyi2rv6xtQpgikM6JG0r6lYE3A5pM=.bin", major: 5, minor: 23, build: 6 },
-        Fw { file: "MERL_045E_0B12_v_5_13_3146_0_h_z1QZXheDmsxIIL4hbB2gd_X1H0lN-pbESC4FEGvv0gg=.bin", major: 5, minor: 13, build: 3146 },
     ] },
     Model { code: "DELP", pid: 0x0b00, name: "Xbox Elite Series 2 controller (model 1797)", level: Level::Unverified, downgrade: false, fws: &[
         Fw { file: "DELP_045E_0B00_v_5_23_6_0_h_JxWi1z5Qk2QjWtZUAC3puP7TebjR789X3GyCFqNKjtg=.bin", major: 5, minor: 23, build: 6 },
@@ -42,23 +40,29 @@ pub const MODELS: &[Model] = &[
 
 pub fn model_for_pid(pid: u16) -> Option<&'static Model> { MODELS.iter().find(|m| m.pid == pid) }
 
-pub fn find_file(name: &str) -> Option<&'static Fw> { MODELS.iter().flat_map(|m| m.fws.iter()).find(|f| f.file == name) }
 
-/// True when this change of version must be refused. `dirn` is the word used in the plan: "upgrade", "downgrade" or "same ...".
-/// Also refused: a file older than the newest one known for the model, even when the USB version shows the same major.minor.
-/// A controller left part-way through an update reports its older version, and "reinstalling" the older file there would repeat the
-/// stage 2 write that made the Series controller restart.
-/// Which parts XPadZap asks a controller about when it only wants to know what it is running (no file involved).
-/// Part 2 is the main firmware on every family. The Series controller also has a part 3 that always carries the same
-/// version when an update finished; if the two disagree, an earlier update was left unfinished.
-pub fn version_stages(m: &Model) -> &'static [u32] { if m.code == "MERL" { &[2, 3] } else { &[2] } }
+/// Exact checks use a fixed query order, independent of the chosen update image.
+pub fn version_stages(m: &Model) -> &'static [u32] { if matches!(m.code, "MERL" | "CRET") { &[2, 4, 3] } else { &[2] } }
+
+/// Component 4 has its own build number. Unknown or incomplete reports are not proof of completion.
+pub fn components_complete(m: &Model, main: (u16, u16, u32), parts: &[(u32, (u16, u16, u32))]) -> bool {
+    let four = match (m.code, main) {
+        ("MERL", (5, 9, 2709)) => (5, 9, 328),
+        ("CRET", (3, 1, 1221)) => (3, 1, 152),
+        ("MERL" | "CRET", (5, 23, 6)) => (5, 23, 330),
+        ("MERL" | "CRET", _) => return false,
+        _ => return parts == [(2, main)],
+    };
+    parts == [(2, main), (4, four), (3, main)]
+}
 
 /// The newest version known for a model in the built-in list.
 pub fn newest_builtin(m: &Model) -> Option<(u16, u16, u32)> { m.fws.iter().map(|f| (f.major, f.minor, f.build)).max() }
 
-/// `newest`: the newest version known for this model, built-in list and Microsoft's catalogue together (caller passes it).
-pub fn downgrade_refused(m: &Model, dirn: &str, allow_downgrade: bool, ver: (u16, u16, u32), newest: Option<(u16, u16, u32)>) -> bool {
-    if m.downgrade || allow_downgrade { return false; }
+/// Only the model can authorize going back. Also refuse obsolete files on other models:
+/// a part-updated controller can still report the older version.
+pub fn downgrade_refused(m: &Model, dirn: &str, _allow_downgrade: bool, ver: (u16, u16, u32), newest: Option<(u16, u16, u32)>) -> bool {
+    if m.downgrade { return false; }
     dirn == "downgrade" || newest.map_or(false, |n| ver < n)
 }
 
@@ -66,10 +70,46 @@ pub fn downgrade_refused(m: &Model, dirn: &str, allow_downgrade: bool, ver: (u16
 mod tests {
     use super::*;
     #[test]
-    fn version_questions_use_part_2_everywhere_and_part_3_only_on_the_series_pad() {
-        for m in MODELS { assert!(version_stages(m).contains(&2), "{}", m.code); }
-        assert_eq!(version_stages(model_for_pid(0x0b12).unwrap()), &[2, 3]);
-        assert_eq!(version_stages(model_for_pid(0x02ea).unwrap()), &[2]);
+    fn version_stages_include_all_three_series_and_one_s_components() {
+        for m in MODELS {
+            let expected: &[u32] = if matches!(m.pid, 0x0b12 | 0x02ea) { &[2, 4, 3] } else { &[2] };
+            assert_eq!(version_stages(m), expected, "{}", m.code);
+        }
+    }
+
+    #[test]
+    fn components_complete_requires_the_exact_model_specific_tuple() {
+        let merl = model_for_pid(0x0b12).unwrap();
+        let cret = model_for_pid(0x02ea).unwrap();
+        for (model, main, four) in [
+            (merl, (5, 9, 2709), (5, 9, 328)), (cret, (3, 1, 1221), (3, 1, 152)),
+            (merl, (5, 23, 6), (5, 23, 330)), (cret, (5, 23, 6), (5, 23, 330)),
+        ] {
+            let parts = [(2, main), (4, four), (3, main)];
+            assert!(components_complete(model, main, &parts));
+            assert!(!components_complete(model, main, &parts[..2]));
+            assert!(!components_complete(model, main, &[(2, main), (3, main)]));
+            assert!(!components_complete(model, main, &[(2, main), (4, main), (3, main)]));
+            assert!(!components_complete(model, main, &[(2, main), (4, four), (2, main)]));
+            assert!(!components_complete(model, main, &[(2, main), (4, four), (3, (0, 0, 0))]));
+            for i in 0..3 {
+                let mut wrong_build = parts;
+                let (_, (_, _, build)) = &mut wrong_build[i];
+                *build += 1;
+                assert!(!components_complete(model, main, &wrong_build));
+            }
+        }
+        let unknown = (5, 24, 0);
+        assert!(!components_complete(merl, unknown, &[(2, unknown), (4, (5, 23, 330)), (3, unknown)]));
+        let series = (5, 9, 2709);
+        assert!(!components_complete(cret, series, &[(2, series), (4, (5, 9, 328)), (3, series)]));
+    }
+
+    #[test]
+    fn merl_has_only_the_pinned_release() {
+        let model = model_for_pid(0x0b12).unwrap();
+        assert_eq!(model.fws.len(), 1);
+        assert_eq!(newest_builtin(model), Some((5, 23, 6)));
     }
 
     #[test]
@@ -80,7 +120,8 @@ mod tests {
         let (old, new) = ((5, 13, 3146), (5, 23, 6));
         let nb = newest_builtin(merl);
         assert!(downgrade_refused(merl, "downgrade", false, old, nb));
-        assert!(!downgrade_refused(merl, "downgrade", true, old, nb));      // the hidden command-line override
+        assert!(downgrade_refused(merl, "downgrade", true, old, nb));
+        assert!(downgrade_refused(merl, "upgrade", true, old, nb));
         assert!(!downgrade_refused(merl, "upgrade", false, new, nb));
         assert!(!downgrade_refused(merl, "same version, rewrite", false, new, nb));
         assert!(downgrade_refused(merl, "same version, rewrite", false, old, nb)); // half-finished pad reporting 5.13, old file

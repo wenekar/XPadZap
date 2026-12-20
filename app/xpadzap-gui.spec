@@ -43,7 +43,7 @@ def keep(entry):
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[('xpadzap-core', '.')],
+    binaries=[(os.environ['XPADZAP_BUNDLE_CORE'], '.')],
     datas=[],
     hiddenimports=[],
     hookspath=[],
@@ -66,8 +66,8 @@ bins = [(d, os.path.join(VENDOR, os.path.basename(d)), t) if os.path.basename(d)
 a.binaries = type(a.binaries)(bins)
 
 # a list of exactly which files go into the app, for the glibc check
-os.makedirs(os.path.join(HERE, 'dist'), exist_ok=True)
-with open(os.path.join(HERE, 'dist', 'bundle-binaries.txt'), 'w') as f:
+os.makedirs(DISTPATH, exist_ok=True)
+with open(os.path.join(DISTPATH, 'bundle-binaries.txt'), 'w') as f:
     for (d, s, t) in a.binaries:
         f.write(f'{d}\t{s}\n')
 

@@ -1,8 +1,11 @@
 //! Controller tester: reads the controller's buttons, sticks and triggers and can make it vibrate.
-//!   xpadzap pad [pid-hex]   -> JSON lines on stdout: {"event":"ready",...}, then {"state":{...}} whenever something changes.
+//!   xpadzap pad [pid-hex | --device ID]   -> JSON lines on stdout: {"event":"ready",...}, then {"state":{...}} whenever something changes.
 //! Commands on stdin (one JSON object per line): {"rumble":{"strong":0-65535,"weak":0-65535,"ms":400}} or {"quit":true}.
 //! Linux only for now (evdev: no extra driver or permission beyond what a game needs).
+use crate::api::DeviceSelection;
 use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
+use std::{os::fd::{AsRawFd, RawFd}, path::{Path, PathBuf}};
 
 /// Raw axis value to 0..1 (triggers) or -1..1 (sticks).
 pub fn norm(v: i32, min: i32, max: i32, signed: bool) -> f64 {
@@ -73,46 +76,106 @@ impl State {
 
 pub struct Cand { pub vid: u16, pub pid: u16, pub gamepad: bool, pub name: String }
 
-/// Which input device to read. Prefer the real controller (same product id); otherwise any Microsoft game pad
-/// (for example the virtual pad Steam creates).
-pub fn pick(cands: &[Cand], want_pid: Option<u16>) -> Option<usize> {
-    let mut best: Option<(u8, usize)> = None;
-    for (i, c) in cands.iter().enumerate() {
-        if c.vid != 0x045e || !c.gamepad { continue; }
-        let score = if want_pid == Some(c.pid) { 2 } else { 1 };
-        if best.map_or(true, |(s, _)| score > s) { best = Some((score, i)); }
+pub(crate) enum Target { Any, Pid(u16), Device(DeviceSelection) }
+
+/// An explicit request needs exactly one matching gamepad, never the first of several.
+fn pick(cands: &[Cand], want_pid: Option<u16>) -> Option<usize> {
+    let mut matches = cands.iter().enumerate().filter(|(_, c)| c.vid == 0x045e && c.gamepad
+        && want_pid.map_or(true, |pid| c.pid == pid));
+    let (index, _) = matches.next()?;
+    if want_pid.is_some() && matches.next().is_some() { return None; }
+    Some(index)
+}
+
+#[cfg(target_os = "linux")]
+fn event_matches(path: &Path, selected: DeviceSelection) -> bool {
+    // xone can insert a child bus between the GIP interface and the event.
+    let Some(iface) = path.ancestors().find(|p| p.join("bInterfaceClass").is_file()) else { return false; };
+    let Some(usb) = iface.parent() else { return false; };
+    let attr = |p: &Path, name: &str| std::fs::read_to_string(p.join(name)).unwrap_or_default().trim().to_owned();
+    attr(iface, "bInterfaceClass") == "ff" && attr(iface, "bInterfaceSubClass") == "47" && attr(iface, "bInterfaceProtocol") == "d0"
+        && attr(usb, "idVendor") == "045e" && attr(usb, "idProduct") == format!("{:04x}", selected.pid)
+        && attr(usb, "bcdDevice") == format!("{:04x}", selected.bcd)
+        && attr(usb, "busnum") == selected.bus.to_string() && attr(usb, "devnum") == selected.address.to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn selected_event(class: &Path, selected: DeviceSelection) -> Option<PathBuf> {
+    let mut found = None;
+    for entry in std::fs::read_dir(class).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if !name.to_str()?.strip_prefix("event").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) { continue; }
+        let event = entry.path().canonicalize().ok()?;
+        if event.file_name()? != name { return None; }
+        if event_matches(&event, selected) && crate::link::gamepad_event(event.parent()?, 0x045e, selected.pid) {
+            if found.is_some() { return None; }
+            found = Some(event);
+        }
     }
-    best.map(|(_, i)| i)
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn event_for_fd(fd: RawFd) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::metadata(format!("/proc/self/fd/{fd}")).ok()?;
+    if !meta.file_type().is_char_device() { return None; }
+    let event = format!("/sys/dev/char/{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    Path::new(&event).canonicalize().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn open_selected<T: AsRawFd>(selected: DeviceSelection, class: &Path, input: &Path,
+                             resolve: impl Fn(RawFd) -> Option<PathBuf>, open: impl FnOnce(&Path) -> Option<T>) -> Option<(PathBuf, T)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let event = selected_event(class, selected)?;
+    let node = input.join(event.file_name()?);
+    // O_PATH pins the name without opening the evdev driver. Check its device number
+    // before granting input access, then check the actual descriptor and USB selection again.
+    let pin = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&node).ok()?;
+    if resolve(pin.as_raw_fd())? != event { return None; }
+    let dev = open(Path::new(&format!("/proc/self/fd/{}", pin.as_raw_fd())))?;
+    if resolve(dev.as_raw_fd())? != event || selected_event(class, selected)? != event { return None; }
+    Some((node, dev))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run(_pid: Option<u16>) -> i32 {
+pub fn run(_target: Target) -> i32 {
     println!("{}", json!({"error": "the controller test is only available on Linux for now"}));
     1
 }
 
 #[cfg(target_os = "linux")]
-pub fn run(want_pid: Option<u16>) -> i32 {
+pub fn run(target: Target) -> i32 {
     use evdev::{FFEffectData, FFEffectKind, FFReplay, FFTrigger};
     use std::io::Write;
-    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     fn line(v: Value) { let mut o = std::io::stdout().lock(); if writeln!(o, "{v}").is_err() { std::process::exit(0); } let _ = o.flush(); } // closed window: stop quietly
 
-    fn look(want_pid: Option<u16>) -> (Vec<(std::path::PathBuf, evdev::Device)>, Vec<Cand>, Option<usize>) {
-        let devs: Vec<(std::path::PathBuf, evdev::Device)> = evdev::enumerate().collect();
-        let cands: Vec<Cand> = devs.iter().map(|(_, d)| Cand {
-            vid: d.input_id().vendor(), pid: d.input_id().product(),
-            gamepad: d.supported_keys().map_or(false, |k| k.contains(evdev::Key::BTN_SOUTH)) && d.supported_absolute_axes().map_or(false, |a| a.contains(evdev::AbsoluteAxisType::ABS_X)),
-            name: d.name().unwrap_or("").to_string(),
-        }).collect();
-        let idx = pick(&cands, want_pid);
-        (devs, cands, idx)
-    }
-    let (mut devs, cands, found) = look(want_pid);
+    let (want_pid, selected) = match target {
+        Target::Any => (None, None),
+        Target::Pid(pid) => (Some(pid), None),
+        Target::Device(device) => (Some(device.pid), Some(device)),
+    };
+    let mut devs: Vec<_> = match selected {
+        Some(s) => open_selected(s, Path::new("/sys/class/input"), Path::new("/dev/input"), event_for_fd,
+                                 |path| evdev::Device::open(path).ok()).into_iter().collect(),
+        None => evdev::enumerate().collect(),
+    };
+    let cands: Vec<Cand> = devs.iter().map(|(_, d)| Cand {
+        vid: d.input_id().vendor(), pid: d.input_id().product(),
+        gamepad: d.supported_keys().map_or(false, |k| k.contains(evdev::Key::BTN_SOUTH)) && d.supported_absolute_axes().map_or(false, |a| a.contains(evdev::AbsoluteAxisType::ABS_X)),
+        name: d.name().unwrap_or("").to_string(),
+    }).collect();
+    let found = pick(&cands, want_pid);
     let idx = match found {
         Some(i) => i,
+        None if selected.is_some() => {
+            line(json!({"error":"cannot uniquely match or open a gamepad input for the selected controller"}));
+            return 1;
+        }
         None => {
             let any = !devs.is_empty();
             // read-only look at what the system is doing with the controller, for the log
@@ -121,7 +184,9 @@ pub fn run(want_pid: Option<u16>) -> i32 {
             let seen: Vec<String> = cands.iter().filter(|c| c.vid == 0x045e).map(|c| format!("{} {:04x}:{:04x}{}", c.name, c.vid, c.pid, if c.gamepad { "" } else { " (not a pad)" })).collect();
             let detail = format!("usb={} driver={} input_node={} microsoft_inputs=[{}] inputs_opened={}", !st.is_empty(), gip.and_then(|i| i.driver.clone()).unwrap_or_else(|| "none".into()),
                                  gip.map_or(false, |i| i.input), seen.join("; "), devs.len());
-            let text = if gip.and_then(|i| i.driver.as_deref()) == Some("usbfs") {
+            let text = if cands.iter().any(|c| c.vid == 0x045e && Some(c.pid) == want_pid && c.gamepad) {
+                "cannot uniquely match a gamepad input to the selected controller".to_string()
+            } else if gip.and_then(|i| i.driver.as_deref()) == Some("usbfs") {
                 let who = gip.map(|i| crate::link::holders(i.bus, i.address)).unwrap_or_default();
                 format!("another program has taken hold of the controller{}, so the system cannot read it", if who.is_empty() { String::new() } else { format!(" ({})", who.join(", ")) })
             } else if gip.map_or(false, |i| i.driver.is_none()) && !crate::link::xbox_driver_present() {
@@ -198,7 +263,7 @@ pub fn run(want_pid: Option<u16>) -> i32 {
                     if !rumble { line(json!({"event":"no_rumble"})); continue; }
                     let g = |k: &str, d: u64| r.get(k).and_then(|x| x.as_u64()).unwrap_or(d);
                     let (strong, weak, ms) = (g("strong", 0).min(65535) as u16, g("weak", 0).min(65535) as u16, g("ms", 400).clamp(50, 3000) as u16);
-                    effect = None; // erase the previous effect first
+                    drop(effect.take()); // erase the previous effect first
                     match dev.upload_ff_effect(FFEffectData { direction: 0, trigger: FFTrigger::default(), replay: FFReplay { length: ms, delay: 0 },
                                                               kind: FFEffectKind::Rumble { strong_magnitude: strong, weak_magnitude: weak } }) {
                         Ok(mut e) => { match e.play(1) { Ok(()) => line(json!({"event":"rumbled"})), Err(x) => line(json!({"event":"rumble_failed","text":x.to_string()})) } effect = Some(e); }
@@ -208,7 +273,6 @@ pub fn run(want_pid: Option<u16>) -> i32 {
             }
         }
     }
-    #[allow(unreachable_code)] { let _ = &effect; 0 }
 }
 
 #[cfg(test)]
@@ -250,6 +314,108 @@ mod tests {
         assert_eq!(j["state"]["lt"], 1.0);
         assert_eq!(j["state"]["dx"], 0);
     }
+    #[test]
+    fn pick_never_substitutes_another_pad_for_an_explicit_pid() {
+        let list = [
+            Cand { vid: 0x045e, pid: 0x028e, gamepad: true, name: "virtual".into() },
+            Cand { vid: 0x045e, pid: 0x02ea, gamepad: false, name: "not a gamepad".into() },
+            Cand { vid: 0x1234, pid: 0x02ea, gamepad: true, name: "other vendor".into() },
+        ];
+        assert_eq!(pick(&list, Some(0x02ea)), None);
+        assert_eq!(pick(&list, Some(0x0b12)), None);
+        assert_eq!(pick(&list, None), Some(0));
+        let identical = [0, 1].map(|_| Cand { vid: 0x045e, pid: 0x02ea, gamepad: true, name: String::new() });
+        assert_eq!(pick(&identical, Some(0x02ea)), None);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_selected_checks_sysfs_before_evdev_and_revalidates_the_open_handle() {
+        use std::{cell::RefCell, fs};
+        let root = std::env::temp_dir().join(format!("xpadzap-selected-event-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let class = root.join("class/input");
+        let input = root.join("dev/input");
+        fs::create_dir_all(&class).unwrap();
+        fs::create_dir_all(&input).unwrap();
+        let event = |name: &str, address: &str, n: u8| {
+            let usb = root.join(name);
+            let iface = usb.join(format!("{name}:1.0"));
+            let pad = iface.join(format!("gip/input/input{n}"));
+            let node = format!("event{n}");
+            fs::create_dir_all(pad.join(&node)).unwrap();
+            fs::create_dir_all(pad.join("id")).unwrap();
+            fs::create_dir_all(pad.join("capabilities")).unwrap();
+            fs::write(pad.join("id/vendor"), "045E").unwrap();
+            fs::write(pad.join("id/product"), "02ea").unwrap();
+            fs::write(pad.join("capabilities/key"), "1000000000000 0 0 0 0").unwrap();
+            fs::write(pad.join("capabilities/abs"), "1").unwrap();
+            for (key, value) in [("idVendor", "045e"), ("idProduct", "02ea"), ("bcdDevice", "0517"), ("busnum", "1"), ("devnum", address)] {
+                fs::write(usb.join(key), format!("{value}\n")).unwrap();
+            }
+            for (key, value) in [("bInterfaceClass", "ff"), ("bInterfaceSubClass", "47"), ("bInterfaceProtocol", "d0")] {
+                fs::write(iface.join(key), value).unwrap();
+            }
+            std::os::unix::fs::symlink(pad.join(&node), class.join(&node)).unwrap();
+            fs::write(input.join(&node), "").unwrap();
+            pad
+        };
+        event("virtual", "7", 0);
+        fs::remove_file(root.join("virtual/virtual:1.0/bInterfaceClass")).unwrap(); // no GIP parent
+        event("1-2", "8", 2);
+        let pad = event("1-4", "7", 4);
+        let other = event("1-4", "7", 5);
+        fs::write(other.join("capabilities/abs"), "0").unwrap(); // same interface, not a gamepad
+        let selected = DeviceSelection::parse("1:7:045e:02ea:5.23").unwrap();
+        let resolve = |fd| {
+            let node = fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+            class.join(node.file_name().unwrap()).canonicalize().ok()
+        };
+        let opened = RefCell::new(Vec::new());
+        let open = |path: &Path| {
+            opened.borrow_mut().push(fs::read_link(path).unwrap());
+            fs::File::open(path).ok()
+        };
+        let find = |selection| open_selected(selection, &class, &input, resolve, open).map(|(path, _)| path);
+        assert_eq!(find(selected), Some(input.join("event4")));
+        assert_eq!(find(DeviceSelection { address: 8, ..selected }), Some(input.join("event2")));
+        assert_eq!(opened.take(), [input.join("event4"), input.join("event2")]);
+        assert_eq!(find(DeviceSelection { address: 9, ..selected }), None);
+        assert_eq!(find(DeviceSelection { bus: 2, ..selected }), None);
+        assert_eq!(find(DeviceSelection { bcd: 0x0301, ..selected }), None);
+        assert_eq!(find(DeviceSelection { pid: 0x0b12, ..selected }), None);
+        fs::write(other.join("capabilities/abs"), "1").unwrap();
+        fs::remove_file(input.join("event5")).unwrap();
+        assert_eq!(find(selected), None); // ambiguous even if one node is inaccessible
+        fs::write(other.join("capabilities/key"), "0").unwrap();
+        fs::write(pad.join("id/product"), "028e").unwrap();
+        assert_eq!(find(selected), None);
+        fs::write(pad.join("id/product"), "02ea").unwrap();
+        let wrong_node = || class.join("event2").canonicalize().ok();
+        assert!(open_selected(selected, &class, &input, |_| wrong_node(), open).is_none());
+        assert!(open_selected(selected, &class, &input, event_for_fd, open).is_none()); // not a character device
+        assert!(opened.take().is_empty());
+
+        // Even after a valid pre-open match, never return a different descriptor or a stale selection.
+        assert!(open_selected(selected, &class, &input, resolve, |path| {
+            let _ = open(path)?;
+            fs::File::open(input.join("event2")).ok()
+        }).is_none());
+        assert!(open_selected(selected, &class, &input, resolve, |path| {
+            let file = open(path)?;
+            fs::write(root.join("1-4/devnum"), "9").unwrap();
+            Some(file)
+        }).is_none());
+        assert_eq!(opened.take(), [input.join("event4"), input.join("event4")]);
+        fs::write(root.join("1-4/devnum"), "7").unwrap();
+        fs::write(root.join("1-2/devnum"), "7").unwrap();
+        assert_eq!(find(selected), None); // two USB parents claiming the same enumeration
+        fs::remove_file(root.join("1-4/idProduct")).unwrap();
+        fs::write(root.join("1-2/1-2:1.0/bInterfaceProtocol"), "00").unwrap();
+        assert_eq!(find(selected), None);
+        assert!(opened.take().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn picks_the_real_pad_over_steams_virtual_pad() {
         let c = |pid, gp| Cand { vid: 0x045e, pid, gamepad: gp, name: String::new() };

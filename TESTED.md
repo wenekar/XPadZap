@@ -1,6 +1,14 @@
 # What has been tested (and what hasn't)
 
-Last updated 2026-12-04, XPadZap TEST-26. Everything below was done by the author on his own controllers, on a Steam Deck (SteamOS, desktop mode), with the Xbox Accessories app on Windows used as the reference and the recovery tool.
+**This experimental branch:** no physical Series firmware writes have been validated. The repository's recorded update sessions are for the **One S**, not a Series 1914 running 5.9.2709. The Series tests exercise host behavior against a model with a real Microsoft image; they do not establish the controller's internal storage layout, ability to boot after a partial write or ability to recover. See [DEVELOPING.md](DEVELOPING.md) for the test procedure. Follow [RECOVERY.md](RECOVERY.md), not historical retry instructions.
+
+## Offline checks for `series-x-1914`
+
+The device-free suite passed 187 Rust tests per build (default read-only and experimental `flash`), including the private image fixtures. For each of 227 transmitted MERL blocks it simulated two interruption points: 454 cases that stopped without automatic recovery. Eight offscreen GUI scripts and six packaging tests passed. The packaging tests use stand-in build tools, not an installed release bundle. No result here validates USB driver restoration, Bluetooth vibration, or a physical firmware upgrade.
+
+## Historical upstream results (TEST-26, 2026-12-04)
+
+Everything below describes the upstream author's own tests and the behavior of the original software, not this branch. Xbox Accessories on Windows was the reference and recovery tool.
 
 ## Xbox One S controller, model 1708 (USB 045e:02ea)
 - Downgrade 5.23.6 to 3.1.1221 and upgrade back to 5.23.6: completed with XPadZap, controller checked afterwards, buttons/sticks/triggers/vibration working.
