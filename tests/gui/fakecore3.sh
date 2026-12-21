@@ -5,7 +5,7 @@ proof=$(printf '%096d' 1)
 old="$XDG_DATA_HOME/CRET_045E_02EA_v_3_1_1221_0_h_jTiIiA-dTfNAZIUbSuoMSX27Ig0xbGGxBRXtY1vHBbg=.bin"
 case "$1" in
 status)
- echo '{"version":"0.1.0","protocol":1,"devices":[{"bus":1,"address":123,"vid":"045e","pid":"02ea","firmware":"5.23","name":"Xbox One S controller (model 1708)","code":"CRET","level":"verified","readable":true,"driver_missing":false,"downgrade":true,"offers":[{"file":"a","version":"5.23.6","direction":"same","downloaded":false,"corrupt":false},{"file":"b","version":"5.17.1","direction":"downgrade","downloaded":false,"corrupt":false}]}],"usb_error":"","flash_enabled":true,"interrupted":null,"fw_dir":"/tmp/fw"}';;
+ echo '{"version":"0.2.0","protocol":2,"devices":[{"bus":1,"address":123,"vid":"045e","pid":"02ea","firmware":"5.23","name":"Xbox One S controller (model 1708)","code":"CRET","level":"verified","readable":true,"driver_missing":false,"downgrade":true,"offers":[{"file":"a","version":"5.23.6","direction":"same","downloaded":false,"corrupt":false},{"file":"b","version":"5.17.1","direction":"downgrade","downloaded":false,"corrupt":false}]}],"usb_error":"","flash_enabled":true,"interrupted":null,"fw_dir":"/tmp/fw"}';;
 version)
  [ "$*" = 'version --device 1:123:045e:02ea:5.23 --for-confirmation' ] || exit 2
  sleep 2

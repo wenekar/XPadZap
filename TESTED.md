@@ -2,6 +2,14 @@
 
 **One physical Series 1914 reached MERL 5.23.6 on Linux**, with exact readback of stages 2, 4 and 3 after restart. It took six separately authorized attempts across multiple revisions. This does not validate a single-pass upgrade or general recovery procedure. The repository's recorded update sessions are for the **One S**, not a Series 1914 running 5.9.2709. The Series tests exercise host behavior against a model with a real Microsoft image; they do not establish the controller's internal storage layout, ability to boot after a partial write or ability to recover. See [DEVELOPING.md](DEVELOPING.md) for the test procedure. Follow [RECOVERY.md](RECOVERY.md), not historical retry instructions.
 
+## GUI fork (`series-gui`, 0.2.0 Alpha)
+
+The GUI and the new 4 → 3 → 2 engine have **not** completed a physical single-pass upgrade. The checkpoint's observed hardware sequence included an earlier busy BEGIN(2); the new updater does not try stage 2 first. In particular, the effect of requesting 4 directly and the added full hash pass before each commit are supported by offline tests, not an uninterrupted hardware capture. No controller has been flashed to test this GUI. The Series support level remains `limited`.
+
+The simulator checks host decisions and reconstructs transmitted bytes at each commit. It shares an address range for 4 and 3, not a model of the internal banks. A simulated disconnect cannot predict whether a real controller can still boot. Fresh component reports and input-device restoration are not functional tests of every control.
+
+Device-free coverage includes the real MERL image with 227 DATA transfers from erased memory (908 simulated interruptions) and a non-erased main partition (68 more interruptions). The GUI stream test feeds the engine's JSON events from simulated runs with and without a restart-only BEGIN(4) through the GUI verifier. Additional checks cover a stop during that restart, contradictory layouts and versions, device replacement during confirmation, missing journal protection, lost failure details and terminal evidence. The eight offscreen GUI suites and simulated packaging checks are not tests of a distributed binary.
+
 ## Physical observations and offline checks for `series-x-1914`
 
 A physical 1914 attempt on the earlier branch revision stopped after busy stage 2 and a restart requested by stage 4. Before any firmware data or commit, stage 3 changed from `5.9.2709` to `0.0.0`. Buttons worked but sticks and triggers stopped responding, including after a power cycle. This does not establish what happened to the stored firmware. The revised same-run continuation has been tested **only in simulation**.
@@ -76,5 +84,6 @@ Everything below describes the upstream author's own tests and the behavior of t
 - Only the models listed above have been written by XPadZap. Other models Microsoft updates the same way (Elite Series 2, Adaptive Controller) use the same procedure, but nothing has been written to them yet.
 - The USB descriptor only carries major.minor (for example 5.23). XPadZap reads the full version (5.23.6) from the controller itself, in a read-only conversation, a few seconds after it is plugged in and again after an update (the controller restarts at the end of the read, the same as unplugging and replugging it). If that read fails, the app shows only 5.23 (what the USB descriptor carries), and refuses to update models other than the Xbox One S.
 
-## Help us test
-If you have a controller that is not listed as tested, especially a Series controller on older firmware, an Elite Series 2 or an Adaptive Controller, and you accept the risk in the README, get in touch through the contact page at https://nerdzap.com/contact/ and tell me how it went. Don't install on a controller you cannot afford to lose.
+---
+
+End of upstream historical notes. For this fork's supported combinations and reporting guidance, see [README.md](README.md).

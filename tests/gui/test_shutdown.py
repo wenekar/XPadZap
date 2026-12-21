@@ -83,7 +83,7 @@ class Shutdown(unittest.TestCase):
         self.device = dict(bus=1, address=2, vid='045e', pid='02ea', name='One S', code='CRET', level='verified',
                            firmware='3.1', driver_missing=False, readable=True, offers=[offer])
         (self.root / 'status').write_text(json.dumps(dict(devices=[self.device], fw_dir=tmp.name,
-            version=main.APP_VERSION, protocol=1, flash_enabled=True, interrupted=None)))
+            version=main.APP_VERSION, protocol=2, flash_enabled=True, interrupted=None)))
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         calls = self.calls = []

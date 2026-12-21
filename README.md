@@ -1,102 +1,68 @@
-# XPadZap — Xbox Series X|S controller (model 1914)
+# XPadZap Series · Linux firmware updater
 
-**Experimental Linux branch of [NerdZap/XPadZap](https://github.com/NerdZap/XPadZap). Firmware writing is disabled by default.**
+An independent fork of [NerdZap/XPadZap](https://github.com/NerdZap/XPadZap) for standard **Xbox Series X|S wireless controllers (model 1914)**. The Rust engine and PyQt6 GUI run natively on Linux. The controller connects by USB, not Bluetooth or the wireless adapter. Firmware comes from Microsoft and is not bundled here.
 
-`series-x-1914` investigates the USB upgrade from **5.9.2709 to MERL 5.23.6** on the standard Series controller (`045e:0b12`), not the console. **One controller reached all three target versions after five stops and a separately guarded continuation. This is not a tested single-pass upgrade or a general recovery tool.** USB 5.23 alone did not establish completion. See [the incident notes](TESTED.md). The GUI does not offer Series writes. Do not flash a working controller without independent recovery available.
+**0.2.0 Alpha · Experimental · Read-only by default.** This is the [`series-gui`](https://github.com/wenekar/XPadZap/tree/series-gui) source branch, not the upstream download.
 
-The branch checks all three firmware components after each restart. If the main component is busy, the experimental updater can defer it rather than skip it. A regression in a committed component stops the run even if the USB version still looks correct. A stage 4 restart can leave stage 3 reporting zero and analog inputs unavailable **before any data transfer**. The [normal deferred-stage path](DEVELOPING.md#series-1914-testing-deferred-stage-2) only applies within the same run. It cannot resume an interrupted update. The simulator tests these decisions; it cannot prove that a controller will boot or recover.
+One physical controller reached the exact target on Linux across **six attempts**, including separately guarded recovery. Sticks and triggers stopped responding after an early restart **before any firmware data was sent**. The new single-pass GUI path has been tested in simulation, not demonstrated on a healthy controller. Verification is what the updater requires before reporting success, not a guarantee of safety. You could permanently lose the controller. If it works and you have no independent recovery option, leave the firmware alone.
 
-See [development and offline testing](DEVELOPING.md), [validation limits](TESTED.md) and [recovery guidance](RECOVERY.md). The One S regression paths remain separate. Elite Series 2 and Adaptive controller writes are disabled, including with `--allow-unverified`.
+## What the GUI supports
 
-**Read-only means no firmware writes. It does not mean no interruption.**
-
-| Operation | Effect on the controller |
+| Controller | Installation in a write-enabled build |
 | --- | --- |
-| `capabilities`, `inspect <local file>` | No device access. |
-| `recovery-check <local file>` | Offline check of the prior 1914 stop against the private journal, trace and shared marker. Does not touch USB, change records or permit a retry. |
-| `status`, `list` | USB discovery. Reads descriptors without claiming the controller or requesting a restart. |
-| `pad`, GUI tester | Opens a gamepad input device. Can send vibration commands; not passive discovery. |
-| `version`, `probe`, GUI exact check, test build’s `flash --dry-run` | Can detach the input driver and restart the controller. Input may not return. These checks are not hardware-validated on this branch. |
+| Series X\|S 1914 · `045e:0b12` | Experimental upgrade from **5.9.2709** to the pinned **MERL 5.23.6** only. No downgrade, reinstall or resume. |
+| One S 1708 · `045e:02ea` | Separate CRET path, recognized 3.1.1221 and 5.23.6 releases only. |
+| Elite Series 2, Adaptive, other accessories | Writes disabled. |
 
-A successful diagnostic does **not** establish write acceptance or recovery. If the controller is working and you cannot recover it independently, stick to offline inspection or discovery.
+USB reports only a major and minor version. **5.23 can appear before the upgrade is finished.** For the Series controller the engine checks all three components:
 
-[![XPadZap running on a Steam Deck with an Xbox Series controller plugged in](images/xpadzap-steamdeck.webp)](https://nerdzap.com/tools/xpadzap/)
+| Component | Required start | Required finish |
+| --- | --- | --- |
+| 2 | 5.9.2709 | 5.23.6 |
+| 4 | 5.9.328 | 5.23.330 |
+| 3 | 5.9.2709 | 5.23.6 |
 
-## ⬇️ Upstream release (different code)
+The file lists 2, 4, 3. Installation runs **4 → 3 → 2** to leave room for the larger stage 2. The engine checks each block against the image, verifies the entire component before committing, and checks identity and versions after each restart. Success requires three acknowledged commits in order, the target partition map, a fresh exact read and the Linux input device returning. Test actual controls separately. See [what was tested](TESTED.md) and [the protocol notes](DEVELOPING.md).
 
-The links, screenshots, download checksums and historical test results below refer to upstream builds. For this branch use [DEVELOPING.md](DEVELOPING.md) and [RECOVERY.md](RECOVERY.md).
+## Run from source
 
-The official download page, with the checksums and the VirusTotal report, is here: **[nerdzap.com/tools/xpadzap](https://nerdzap.com/tools/xpadzap/)**
+Use a Linux desktop with Rust/Cargo, a C toolchain, Python 3 and PyQt6. As your regular user, from this branch:
 
-Full guide (what has been tested, setup, risks, recovery, error codes, troubleshooting, FAQ): **[XPadZap documentation](https://nerdzap.com/tools/xpadzap-info/)**
-
-### Key Features
-
-- **Native Linux app:** one file that runs from Desktop Mode on the Steam Deck and on other 64-bit Linux systems. Nothing else to install, and no Windows PC, dual-boot or virtual machine.
-- **Microsoft's own firmware:** firmware comes from Microsoft, not this repository. A listed candidate still requires an exact device check. Series support in this branch is restricted to the pinned MERL 5.23.6 image.
-- **Exact firmware version:** USB only reports a rounded number (5.23), so XPadZap asks the controller itself for the full version (for example 5.23.6).
-- **Guard rails:** it checks the controller is the model it expects, refuses the wrong file, never writes the controller's boot stage, blocks downgrades except on the Xbox One S, and stops on any answer it does not recognise.
-- **Clear error codes:** if an update stops, it shows a short error code, how far it got and what to do next, and may save a private packet trace. Do not publish it.
-- **Controller tester:** check buttons, sticks, triggers and vibration after an update.
-- **Free:** no sign-up, no limits, no tracking.
-
-### Screenshots
-
-| Update in progress | Test Controller |
-| --- | --- |
-| ![XPadZap mid-update with a progress bar, a do-not-unplug warning and a live log](images/xpadzap-updating.webp) | ![XPadZap Test Controller window showing buttons, sticks, triggers and vibration controls](images/xpadzap-tester.webp) |
-
-### What has been tested
-
-Tested on the author's own Xbox One S (model 1708) and Xbox Series (model 1914) controllers, mainly on a Steam Deck and then on CachyOS, Linux Mint 21.3, Fedora 45, Ubuntu 26.04 and Bazzite 45. The Xbox Elite Series 2 and the Xbox Adaptive Controller have **not** been tested. Other controllers are not supported. The details, including what was not tested, are in [TESTED.md](TESTED.md) and in the [documentation](https://nerdzap.com/tools/xpadzap-info/).
-
-### Requirements
-
-A 64-bit x86 Linux PC or a Steam Deck in Desktop Mode, an Xbox One S, Series X|S, Elite Series 2 or Adaptive controller, a USB data cable (not a charge-only one), and an internet connection to download the firmware. Updates only work over USB, not Bluetooth or the wireless adapter. You will be asked for your password once, to install a small USB permission file.
-
-## 🔒 Checking the download
-
-Only the website download is the official build. Its SHA-256 checksums are in [`SHA256SUMS`](SHA256SUMS) and on the [XPadZap page](https://nerdzap.com/tools/xpadzap/). To check them, run this in the folder with the files you downloaded:
-
-```bash
-sha256sum -c --ignore-missing SHA256SUMS
+```sh
+cargo build --locked --release --no-default-features
+target/release/xpadzap capabilities
+XPADZAP_CORE="$PWD/target/release/xpadzap" python3 app/main.py
 ```
 
-The `xpadzap` app was scanned on [VirusTotal](https://www.virustotal.com/gui/file/f8842d6bc3ac27d555122dc644c67468cd407c2e52fb1c35434a2c915d1b6d7c): no security vendor flagged it (0 of 61 at the time of scanning).
+Expect `version: "0.2.0"`, integer `protocol: 2` and `flash_enabled: false`. A read-only engine cannot install firmware. See [building and testing](DEVELOPING.md) for the separate write-enabled development variant. Do not substitute an upstream executable.
 
-XPadZap talks to USB devices and downloads files, both on purpose, so heuristic scanners can occasionally flag programs like it. It only contacts Microsoft's servers, for the firmware list and files, plus a small button image from Buy Me a Coffee. It sends nothing about you or your controller to NerdZap.
+- **Offline:** `capabilities`, `inspect <local-file>` and `recovery-check <local-file>` do not open USB. The last command recognizes one historical failure, not the controller's current condition.
+- **Discovery:** `status` and `list` read USB descriptors without claiming the interface. The GUI can also refresh Microsoft's catalogue.
+- **Tester:** opens the gamepad input device and can send vibration commands.
+- **Disruptive:** **Check exact firmware**, `version`, `probe` and a write-enabled engine's `flash --dry-run` can detach the driver and restart the controller. Input may not return. They do not establish that writing is safe.
 
-## 🛠 Support and Feedback
+## Write protection
 
-If an update stops, follow [RECOVERY.md](RECOVERY.md). Preserve the update journal and any logs locally. Raw packet traces can include firmware bytes; do not post them publicly. When reporting issues, distinguish this branch from the upstream release.
+On a **new installation only**, the administrator must provision a dedicated persistent `/var/lib/xpadzap` for one trusted desktop user. The GUI's USB permission button is separate. Before creating anything, check for existing records. **If the directory or any prior update record exists, stop and review it; do not replace, rename or delete it.**
 
-## 👨‍💻 For Power Users (Building from Source)
+For a fresh dedicated directory, run from the intended desktop account. `mkdir` without `-p` must succeed before ownership can change:
 
-This repository is the complete source for XPadZap. The engine is written in Rust (`src/`) and the window is Python with PyQt6 (`app/main.py`), packed into one file with PyInstaller. [DEVELOPING.md](DEVELOPING.md) has the details:
-
-```bash
-FEATURES= ./build-linux-static.sh   # explicitly read-only
-FEATURES= ./build-gui.sh            # package the matching engine
+```sh
+sudo mkdir -m 0711 /var/lib/xpadzap && sudo chown "$(id -u):$(id -g)" /var/lib/xpadzap
 ```
 
-A build without `FEATURES=flash` cannot write firmware. Use a build you made yourself at your own risk, the same as the official one.
+Both this directory and the user's XDG data directory need writable, persistent local ext, XFS or Btrfs storage. Do not use a live image, disposable container or temporary filesystem. **Never run the GUI or updater as root.** An unresolved journal, a historical recovery reservation or unreadable protection records block controller operations. This is intentional, even if the device appears to work.
 
-## 🙏 Credits
+## Using the experimental GUI
 
-XPadZap stands on a lot of open source work: [libusb](https://libusb.info) (LGPL-2.1+) through [rusb](https://github.com/a1ien/rusb) (MIT), [Rust](https://www.rust-lang.org), PyQt6 (GPL-3.0) and Qt (LGPL-3.0), and [PyInstaller](https://pyinstaller.org) (GPL-2.0 with an exception for the programs it builds). The full list is in [NOTICE](NOTICE).
+1. Read [the risks and evidence](TESTED.md) and [recovery guidance](RECOVERY.md). Use reliable power and a direct USB data cable. Close games, Steam and other controller tools. Connect only the intended controller.
+2. Confirm the model. If necessary, use the USB permission setup. Choose **Check exact firmware** only if ready for a controller restart. A readable serial and stable physical USB port are required to install.
+3. Select the offered Microsoft firmware and download it, or select the original unmodified file with its original name. The engine checks the built-in SHA-256 and image layout. An offer is not permission to write.
+4. In a write-enabled build, review the source, target and experimental warning before granting consent. Keep the computer awake, the cable connected and the updater open. A graceful stop can still require writing both application stages if an earlier restart disrupted one of them. It is not an immediate shutdown.
+5. **If anything stops, do not retry.** Preserve the records and follow [RECOVERY.md](RECOVERY.md). After verified success, select the controller again before testing buttons, sticks, triggers and vibration.
 
-Xbox controllers, their firmware and the Xbox Accessories app are made and owned by Microsoft. XPadZap downloads the firmware from Microsoft and does **not** include or redistribute it.
+## Reporting and credits
 
-## ⚖️ Disclaimer
+Specify the branch, revision, model, error code, stage and restoration result. Never post firmware, packet traces, private logs, serial numbers or paths containing personal information. The [hardware checkpoint](https://github.com/wenekar/XPadZap/tree/series-x-1914) documents the investigation; its incident-specific commands are not part of this updater.
 
-Provided as is, with no warranty. Use it at your own risk. NerdZap is not responsible for data loss or damage to a device, including a controller whose firmware update goes wrong. XPadZap is not affiliated with or endorsed by Microsoft.
-
-## 📄 GPL v3 license
-
-Released under the [GNU General Public License, version 3](LICENSE). The PyQt6 window is GPL v3, so XPadZap as a whole is too.
-
----
-
-[![Buy Me A Beer](https://img.shields.io/badge/Buy_Me_A_Beer-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/nerdzap)
-[![Subscribe on YouTube](https://img.shields.io/badge/YouTube-Subscribe-FF0000?style=for-the-badge&logo=youtube&logoColor=white&labelColor=282828)](https://www.youtube.com/@nerdzap?sub_confirmation=1)
-[![Visit NerdZap](https://img.shields.io/badge/Website-NerdZap.com-FF6600?style=for-the-badge&logo=firefoxbrowser&logoColor=white&labelColor=282828)](https://nerdzap.com)
+Original application by Ash Lockett / NerdZap. Thanks to the authors of [XPadZap PR #1](https://github.com/NerdZap/XPadZap/pull/1) and [xboxctl](https://github.com/bb441db/xboxctl/pull/21) for the independent hardware reports. [GPL v3](LICENSE) · [Notices](NOTICE). This fork is not affiliated with Microsoft or endorsed by NerdZap. No warranty.

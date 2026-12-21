@@ -1,4 +1,6 @@
-XPadZap 0.1.0
+XPadZap Series 0.2.0 — independent Linux fork (https://github.com/wenekar/XPadZap)
+Modified in December 2026: Series 1914 updater, GUI, protocol checks, tests and packaging.
+Based on XPadZap 0.1.0:
 Copyright (C) 2026 Ash Lockett, NerdZap (https://nerdzap.com)
 
 XPadZap is free software: you can redistribute it and/or modify it under the
@@ -10,10 +12,8 @@ WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. Updating controller firmware can leave a controller
 unusable. See README.md, TESTED.md and RECOVERY.md before you use it.
 
-This is the complete source for the XPadZap 0.1.0 Linux download. Build it with
-build-linux-static.sh (the Rust core, built with FEATURES=flash) and build-gui.sh
-(the PyQt6 window, packed into one file with PyInstaller). DEVELOPING.md has the
-details.
+This fork is not the NerdZap download. Firmware writing is disabled by default.
+See DEVELOPING.md for the Rust core and PyQt6 / PyInstaller build instructions.
 
 Parts of XPadZap, and the licences they come under:
 - XPadZap's own code (src/, app/main.py, scripts, tests): GPL v3, above.

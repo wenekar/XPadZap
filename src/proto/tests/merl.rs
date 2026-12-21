@@ -4,7 +4,10 @@
 use super::*;
 use std::{cell::RefCell, rc::Rc};
 
-mod recovery_replay;
+mod gaps;
+mod gui;
+mod partitions;
+mod recording;
 
 const ID: Option<(u16, u16)> = Some((0x045e, 0x0b12));
 const OLD: (u16, u16, u32) = (5, 9, 2709);
@@ -17,7 +20,12 @@ const FINISH: [(u16, u16, u32); 3] = [NEW, NEW_4, NEW];
 
 // Test-only substitute for the private image. Real digest checks run below.
 pub(in crate::proto) fn fixtures() -> Plan<'static> {
-    static MAIN: [u8; 0x22000] = [2; 0x22000];
+    static MAIN: [u8; 0x22000] = {
+        let mut bytes = [2; 0x22000];
+        let mut i = 0x21000;
+        while i < bytes.len() { bytes[i] = 0xff; i += 1; }
+        bytes
+    };
     static FOUR: [u8; 0x7e000] = [4; 0x7e000];
     static THREE: [u8; 0x7e000] = [3; 0x7e000];
     Plan { release: series::Release::Merl5236, stages: vec![
@@ -29,15 +37,13 @@ pub(in crate::proto) fn fixtures() -> Plan<'static> {
 
 #[derive(Default)]
 struct Scenario {
-    accept_main: bool,
-    accept_main_after_four: bool,
     duplicate_four: bool,
     old_reply: Option<Vec<u8>>,
     busy: Option<u32>,
     restart_four: bool,
     zero_on_four_restart: bool,
     restart_three: u32,
-    restart_deferred_main: bool,
+    restart_main: bool,
     lose_four_after_three: bool,
     lose_commit_ack: Option<u32>,
     interrupt: Option<(u32, bool)>, // false: torn programming, true: stored but no ACK
@@ -61,13 +67,15 @@ impl<'a> Pad<'a> {
     fn new(stages: &'a Plan<'a>) -> Self {
         let dev = fake_dev(stages, OLD, Knobs::ok());
         dev.borrow_mut().id = ID.unwrap();
-        dev.borrow_mut().ver.insert(4, OLD_4);
+        dev.borrow_mut().ver.extend([(4, OLD_4), (1, OLD), (5, ZERO), (6, ZERO), (7, ZERO)]);
         Self { stages, dev, scenario: RefCell::default() }
     }
 
     fn open(&self) -> Wire<'_> {
-        let (major, minor, _) = self.dev.borrow().ver[&2];
-        Wire { pad: self, link: Fake::open(&self.dev), bcd: Some(major << 8 | minor) }
+        // Change capabilities after the application install, independently
+        // of injected component report faults or USB descriptor overrides.
+        let bcd = if self.scenario.borrow().commits.contains(&3) { 0x0517 } else { 0x0509 };
+        Wire { pad: self, link: Fake::open(&self.dev), bcd: Some(bcd), layout: bcd == 0x0517 }
     }
 
     fn update(&self) -> Result<Vec<Vec<Op>>, String> {
@@ -86,6 +94,7 @@ struct Wire<'a> {
     pad: &'a Pad<'a>,
     link: Fake,
     bcd: Option<u16>,
+    layout: bool,
 }
 
 impl Link for Wire<'_> {
@@ -108,16 +117,20 @@ impl Link for Wire<'_> {
             assert_eq!(p[13..17], st.len.to_le_bytes());
             sc.attempts.push(stage);
             let mut d = self.pad.dev.borrow_mut();
-            let accept = sc.accept_main || (sc.accept_main_after_four && d.ver[&4] == NEW_4);
-            d.k.begin = if sc.busy == Some(stage) || (!accept && stage == 2 && (d.ver[&4] != NEW_4 || d.ver[&3] != NEW)) {
+            // A willing device is not permission to start the growing main image.
+            if stage == 2 {
+                assert_eq!(sc.commits, [4, 3]);
+                assert_eq!([d.ver[&2], d.ver[&4], d.ver[&3]], [OLD, NEW_4, NEW]);
+            }
+            d.k.begin = if sc.busy == Some(stage) {
                 4
             } else if stage == 4 && sc.restart_four {
                 sc.restart_four = false;
                 // PR #1's first trace: no block or commit before the next scan.
                 if sc.zero_on_four_restart { d.ver.insert(3, ZERO); }
                 3
-            } else if stage == 2 && sc.restart_deferred_main && sc.commits == [4, 3] {
-                sc.restart_deferred_main = false;
+            } else if stage == 2 && sc.restart_main && sc.commits == [4, 3] {
+                sc.restart_main = false;
                 3
             } else if stage == 3 && sc.restart_three > 0 {
                 sc.restart_three -= 1;
@@ -136,18 +149,13 @@ impl Link for Wire<'_> {
             }
         }
         if cmd == Some(5) {
-            let mut d = self.pad.dev.borrow_mut();
+            let d = self.pad.dev.borrow();
             let (id, ver) = d.pending.unwrap();
             let st = self.pad.stages.iter().find(|s| s.stage == id).unwrap();
             assert_eq!(ver, st.ver);
             for (i, bytes) in st.data.chunks_exact(4096).enumerate() {
                 let addr = st.addr + i as u32 * 4096;
                 let held = d.memory.get(&addr).map(Vec::as_slice).unwrap_or(&[0xff; 4096]);
-                if held != bytes && sc.damage_block.is_some() {
-                    // This simulated device detects the damage and refuses commit.
-                    d.k.commit = [5, 21];
-                    break;
-                }
                 assert!(held == bytes, "wrong received bytes at {id}:{addr:x}");
             }
             sc.commits.push(id);
@@ -171,7 +179,7 @@ impl Link for Wire<'_> {
             if sc.duplicate_four && sc.queries == 2 {
                 sc.old_reply = self.link.out.back().cloned();
             }
-            if sc.duplicate_four && sc.queries == 9 {
+            if sc.duplicate_four && sc.queries == 6 {
                 // After the new request ACK but before the real version reply.
                 self.link.out.insert(1, sc.old_reply.take().unwrap());
             }
@@ -205,23 +213,28 @@ impl Link for Wire<'_> {
         Ok(())
     }
 
-    fn recv(&mut self, t: Duration) -> Result<Option<Vec<u8>>, String> { self.link.recv(t) }
+    fn recv(&mut self, t: Duration) -> Result<Option<Vec<u8>>, String> {
+        let Some(mut p) = self.link.recv(t)? else { return Ok(None); };
+        // 5.9 has no layout extension, even after committing 4.
+        if self.layout && p.starts_with(&[12, 48]) && p[4] == 1 { partitions::extend_reply(&mut p); }
+        Ok(Some(p))
+    }
 }
 
 #[test]
-fn busy_main_restarts_and_all_versions_are_read_back_together() {
+fn restart_four_and_all_versions_and_partitions_are_read_back_together() {
     let _g = guard();
     let stages = fixtures();
     let pad = Pad::new(&stages);
     pad.scenario.borrow_mut().restart_four = true;
     let sessions = pad.update().unwrap();
-    assert_eq!(pad.scenario.borrow().attempts, [2, 4, 2, 4, 3, 2]);
-    assert_eq!(sessions.last().unwrap(), &[Op::Info, Op::Query(2), Op::Query(4), Op::Query(3), Op::Reset(7)]);
+    assert_eq!(pad.scenario.borrow().attempts, [4, 4, 3, 2]);
+    assert_eq!(sessions.last().unwrap(), &[Op::Info, Op::Query(1), Op::Query(5), Op::Query(6), Op::Query(7), Op::Query(2), Op::Query(4), Op::Query(3), Op::Reset(7)]);
     pad.check_complete();
 }
 
 #[test]
-fn busy_main_then_restart_four_can_expose_zero_three_before_any_data() {
+fn restart_four_can_expose_zero_three_before_any_data() {
     let _g = guard();
     let stages = fixtures();
     let pad = Pad::new(&stages);
@@ -236,16 +249,16 @@ fn busy_main_then_restart_four_can_expose_zero_three_before_any_data() {
         }
         Ok(pad.open())
     }, &stages, ID, &START, &mut |_| {}).unwrap();
-    assert_eq!(pad.scenario.borrow().attempts, [2, 4, 2, 4, 3, 2]);
-    assert_eq!(sessions.last().unwrap(), &[Op::Info, Op::Query(2), Op::Query(4), Op::Query(3), Op::Reset(7)]);
+    assert_eq!(pad.scenario.borrow().attempts, [4, 4, 3, 2]);
+    assert_eq!(sessions.last().unwrap(), &[Op::Info, Op::Query(1), Op::Query(5), Op::Query(6), Op::Query(7), Op::Query(2), Op::Query(4), Op::Query(3), Op::Reset(7)]);
     pad.check_complete();
 }
 
 #[test]
-fn zero_three_continuation_requires_busy_main_and_stable_readback() {
+fn zero_three_after_four_restart_requires_stable_readback() {
     let _g = guard();
     let stages = fixtures();
-    for cause in ["accepted-main", "changed-three", "lost-return", "busy-four", "wrong-bcd"] {
+    for cause in ["changed-two", "changed-three", "lost-return", "busy-four", "wrong-bcd"] {
         let pad = Pad::new(&stages);
         pad.scenario.borrow_mut().restart_four = true;
         pad.scenario.borrow_mut().zero_on_four_restart = true;
@@ -254,7 +267,7 @@ fn zero_three_continuation_requires_busy_main_and_stable_readback() {
             if n == 1 {
                 let mut sc = pad.scenario.borrow_mut();
                 match cause {
-                    "accepted-main" => sc.accept_main = true,
+                    "changed-two" => sc.change_after_query = Some((sc.queries + 3, 2)),
                     "changed-three" => sc.change_after_query = Some((sc.queries + 3, 3)),
                     "lost-return" => return Err("lost after BEGIN 4".into()),
                     "busy-four" => sc.busy = Some(4),
@@ -268,7 +281,7 @@ fn zero_three_continuation_requires_busy_main_and_stable_readback() {
         let f = last_fault().unwrap();
         assert_eq!(f.state, State::StageBegun, "{cause}");
         let attempts: &[u32] = match cause {
-            "accepted-main" => &[2, 4, 2], "busy-four" => &[2, 4, 2, 4], _ => &[2, 4],
+            "busy-four" => &[4, 4], _ => &[4],
         };
         assert_eq!(pad.scenario.borrow().attempts, attempts, "{cause}");
         assert_eq!(pad.dev.borrow().written, 0);
@@ -277,36 +290,30 @@ fn zero_three_continuation_requires_busy_main_and_stable_readback() {
 }
 
 #[test]
-fn four_restart_after_main_commit_cannot_authorize_zero_three() {
+fn fresh_zero_three_never_reaches_a_begin_even_when_four_would_restart() {
     let _g = guard();
     let stages = fixtures();
     let pad = Pad::new(&stages);
-    pad.scenario.borrow_mut().accept_main = true;
+    pad.dev.borrow_mut().ver.insert(3, ZERO);
     pad.scenario.borrow_mut().restart_four = true;
-    pad.scenario.borrow_mut().zero_on_four_restart = true;
     assert!(pad.update().is_err());
     let f = last_fault().unwrap();
     assert_eq!((f.code, f.stage), ("inconsistent-stages", Some(3)));
-    assert_eq!(pad.scenario.borrow().attempts, [2, 4]);
-    assert_eq!(pad.scenario.borrow().commits, [2]);
+    assert!(pad.scenario.borrow().attempts.is_empty());
+    assert_eq!(pad.dev.borrow().resets, 0);
 }
 
 #[test]
-fn usb_can_report_523_after_both_shared_commits_before_deferred_main() {
+fn usb_must_report_523_after_both_shared_commits_including_restart_only_main() {
     let _g = guard();
     let stages = fixtures();
     for restart in [false, true] {
         let pad = Pad::new(&stages);
-        pad.scenario.borrow_mut().restart_deferred_main = restart;
-        run_update_approved(|_| {
-            let mut wire = pad.open();
-            if pad.scenario.borrow().commits == [4, 3] {
-                assert_eq!(pad.dev.borrow().ver[&2], OLD);
-                wire.bcd = Some(0x0517);
-            }
-            Ok(wire)
-        }, &stages, ID, &START, &mut |_| {}).unwrap();
+        pad.scenario.borrow_mut().restart_main = restart;
+        pad.update().unwrap();
         pad.check_complete();
+        let expected = if restart { vec![4, 3, 2, 2] } else { vec![4, 3, 2] };
+        assert_eq!(pad.scenario.borrow().attempts, expected);
     }
     // A later process seeing the same tuple has no authority to finish it.
     assert!(series::approve(ID, &stages, &[OLD, NEW_4, NEW]).is_err());
@@ -318,12 +325,12 @@ fn usb_descriptor_cannot_jump_early_revert_or_change_on_restart_only() {
     let stages = fixtures();
     for (descriptors, attempts) in [
         (vec![0x0517], vec![]),
-        (vec![0x0509, 0x0517], vec![2, 4]),
-        (vec![0x0509, 0x0509, 0x0517, 0x0509], vec![2, 4, 3, 2]),
-        (vec![0x0509, 0x0509, 0x0509, 0x0517], vec![2, 4, 3, 2]),
+        (vec![0x0509, 0x0517], vec![4]),
+        (vec![0x0509, 0x0509, 0x0517, 0x0509], vec![4, 3, 2]),
+        (vec![0x0509, 0x0509, 0x0509], vec![4, 3]),
     ] {
         let pad = Pad::new(&stages);
-        pad.scenario.borrow_mut().restart_deferred_main = true;
+        pad.scenario.borrow_mut().restart_main = true;
         let r = run_update_approved(|n| {
             let mut wire = pad.open();
             wire.bcd = Some(descriptors[n]);
@@ -340,8 +347,8 @@ fn every_series_session_requires_a_known_usb_descriptor() {
     let _g = guard();
     let stages = fixtures();
     for (restart_only, at, attempts) in [
-        (false, 0, vec![]), (true, 1, vec![2, 4]), (false, 1, vec![2, 4]),
-        (false, 2, vec![2, 4, 3]), (false, 3, vec![2, 4, 3, 2]),
+        (false, 0, vec![]), (true, 1, vec![4]), (false, 1, vec![4]),
+        (false, 2, vec![4, 3]), (false, 3, vec![4, 3, 2]),
     ] {
         for bcd in [None, Some(0x0518)] {
             let pad = Pad::new(&stages);
@@ -396,10 +403,9 @@ fn stop_between_identity_and_claim_is_deferred_only_through_the_shared_pair() {
 
     let _g = guard();
     let stages = fixtures();
-    for (accept_main, at) in [(true, 1), (false, 1), (false, 2)] {
+    for at in [1, 2, 3] {
         let stop = StopRequest;
         let pad = Pad::new(&stages);
-        pad.scenario.borrow_mut().accept_main = accept_main;
         let connections = Connections { pad: &pad, stop: &stop, at };
         let mut checked_three = false;
         let result = run_update_approved(connections, &stages, ID, &START, &mut |event| {
@@ -408,15 +414,81 @@ fn stop_between_identity_and_claim_is_deferred_only_through_the_shared_pair() {
         assert!(result.is_err() && stop_requested());
         let f = last_fault().unwrap();
         assert_eq!((f.code, f.state), ("stopped", State::StageCommitted));
-        if accept_main {
+        if at == 3 {
             assert_eq!(f.detail, STOP_BEFORE_CLAIM);
-            assert_eq!(pad.scenario.borrow().attempts, [2]);
-            assert_eq!(pad.dev.borrow().resets, 1);
+            assert_eq!(pad.scenario.borrow().attempts, [4, 3, 2]);
+            assert_eq!(pad.dev.borrow().resets, 3);
         } else {
             assert!(checked_three);
-            assert_eq!(pad.scenario.borrow().attempts, [2, 4, 3]);
+            assert_eq!(pad.scenario.borrow().attempts, [4, 3]);
             assert_eq!(pad.scenario.borrow().commits, [4, 3]);
             assert_eq!(pad.dev.borrow().resets, 2);
+        }
+    }
+}
+
+#[test]
+fn stop_at_four_restart_checks_the_return_and_finishes_only_a_disrupted_pair() {
+    struct Restart<'a> { pad: &'a Pad<'a>, stop: &'a StopRequest, at: &'static str }
+    struct Interrupt<'a> { wire: Wire<'a>, stop: &'a StopRequest, at: &'static str, session: usize }
+    impl Link for Interrupt<'_> {
+        fn usb_bcd(&self) -> Option<u16> { self.wire.usb_bcd() }
+        fn recv(&mut self, t: Duration) -> Result<Option<Vec<u8>>, String> { self.wire.recv(t) }
+        fn send(&mut self, p: &[u8]) -> Result<(), String> {
+            self.wire.send(p)?;
+            if (self.at == "reset" && self.session == 0 && p[0] == 5 && p[4] == 7)
+                || (self.at == "second reset" && self.session == 1 && p[0] == 5 && p[4] == 7)
+                || (self.at == "scan" && self.session == 1 && p.starts_with(&[12, 48]) && p[4] == 1 && p[5] == 2) {
+                self.stop.request();
+            }
+            Ok(())
+        }
+    }
+    impl<'a> UpdateConnections<Interrupt<'a>> for Restart<'a> {
+        fn open(&mut self, n: usize, defer_stop: bool) -> Result<Interrupt<'a>, String> {
+            if self.at == "claim" && n == 1 { self.stop.request(); }
+            if self.at == "second reset" && n == 1 { self.pad.scenario.borrow_mut().restart_four = true; }
+            crate::link::claim_if_running(defer_stop, || Ok(Interrupt {
+                wire: self.pad.open(), stop: self.stop, at: self.at, session: n,
+            }))
+        }
+        fn wait_input(&mut self) -> Result<(), String> { panic!("no reset after BEGIN") }
+    }
+    let _g = guard();
+    let stages = fixtures();
+    for at in ["reset", "claim", "scan", "second reset"] {
+        for outcome in ["zero", "unchanged", "contradiction"] {
+            if at == "second reset" && outcome != "zero" { continue; }
+            let stop = StopRequest;
+            let pad = Pad::new(&stages);
+            pad.scenario.borrow_mut().restart_four = true;
+            pad.scenario.borrow_mut().zero_on_four_restart = outcome != "unchanged";
+            if outcome == "contradiction" { pad.scenario.borrow_mut().change_after_query = Some((6, 4)); }
+            let connections = Restart { pad: &pad, stop: &stop, at };
+            let mut checked_three = false;
+            let result = run_update_approved(connections, &stages, ID, &START, &mut |event| {
+                if matches!(event, Event::Matched(3)) { checked_three = true; }
+            });
+            assert!(result.is_err() && stop_requested());
+            let fault = last_fault().unwrap();
+            let sc = pad.scenario.borrow();
+            if outcome == "zero" {
+                assert!(checked_three, "stop at {at} stranded the shared pair");
+                let expected: &[u32] = if at == "second reset" { &[4, 4, 4, 3] } else { &[4, 4, 3] };
+                assert_eq!(sc.attempts, expected);
+                assert_eq!(sc.commits, [4, 3]);
+                assert_eq!((fault.code, fault.state), ("stopped", State::StageCommitted));
+            } else {
+                assert_eq!(sc.attempts, [4]);
+                assert_eq!(pad.dev.borrow().written, 0);
+                assert_eq!(fault.state, State::StageBegun);
+                if outcome == "unchanged" {
+                    assert_eq!(sc.queries, 9, "must recheck 2, 4 and 3 even after stop");
+                    assert_eq!(fault.code, "stopped");
+                } else {
+                    assert_eq!((fault.code, fault.stage), ("inconsistent-stages", Some(4)));
+                }
+            }
         }
     }
 }
@@ -431,7 +503,7 @@ fn restart_loop_names_three_without_losing_the_risk_from_four() {
     let f = last_fault().unwrap();
     assert_eq!((f.code, f.stage, f.status, f.state), ("restart-loop", Some(3), Some(3), State::EarlierStagesDone));
     assert_eq!(pad.scenario.borrow().commits, [4]);
-    assert_eq!(pad.scenario.borrow().attempts, [2, 4, 3, 3, 3, 3]);
+    assert_eq!(pad.scenario.borrow().attempts, [4, 3, 3, 3, 3]);
 }
 
 #[test]
@@ -440,42 +512,48 @@ fn stop_pending_before_begin_four_never_starts_the_shared_pair() {
     let stop = StopRequest;
     let stages = fixtures();
     let pad = Pad::new(&stages);
-    let r = run_update_approved(|_| Ok(pad.open()), &stages, ID, &START, &mut |event| {
+    struct FirstRead<'a>(&'a Pad<'a>);
+    impl<'a> UpdateConnections<Wire<'a>> for FirstRead<'a> {
+        fn open(&mut self, n: usize, _: bool) -> Result<Wire<'a>, String> {
+            assert_eq!(n, 0);
+            Ok(self.0.open())
+        }
+        fn wait_input(&mut self) -> Result<(), String> { Ok(()) }
+    }
+    let r = run_update_approved(FirstRead(&pad), &stages, ID, &START, &mut |event| {
         if matches!(event, Event::Info(text) if text.starts_with("stage 4 ->")) { stop.request(); }
     });
     assert!(r.is_err());
     let f = last_fault().unwrap();
     assert_eq!((f.code, f.stage, f.state), ("stopped", Some(4), State::Untouched));
-    assert_eq!(pad.scenario.borrow().attempts, [2]);
+    assert!(f.detail.contains("input returned"));
+    assert!(pad.scenario.borrow().attempts.is_empty());
     assert_eq!(pad.dev.borrow().written, 0);
-    assert_eq!(pad.dev.borrow().resets, 0, "a busy BEGIN was still an attempt");
+    assert_eq!(pad.dev.borrow().resets, 1, "read-only handback before any BEGIN");
 }
 
 #[test]
-fn graceful_stop_during_a_shared_stage_checks_three_before_stopping_and_never_starts_deferred_two() {
+fn graceful_stop_during_a_shared_stage_checks_three_before_stopping_and_never_starts_two() {
     let _g = guard();
     let stages = fixtures();
-    for accept_main in [true, false] {
-        for during in [4, 3] {
-            let stop = StopRequest;
-            let pad = Pad::new(&stages);
-            pad.scenario.borrow_mut().accept_main = accept_main;
-            pad.scenario.borrow_mut().restart_three = 1;
-            let mut checked_three = false;
-            let r = run_update_approved(|_| Ok(pad.open()), &stages, ID, &START, &mut |event| match event {
-                Event::Block { stage, done: 1, .. } if stage == during => stop.request(),
-                Event::Matched(3) => checked_three = true,
-                _ => {}
-            });
-            assert!(r.is_err());
-            let f = last_fault().unwrap();
-            assert_eq!((f.code, f.stage, f.state), ("stopped", Some(3), State::StageCommitted));
-            assert!(checked_three && stop_requested());
-            assert_eq!(pad.scenario.borrow().attempts, [2, 4, 3, 3]);
-            let d = pad.dev.borrow();
-            assert_eq!((d.ver[&4], d.ver[&3]), (NEW_4, NEW));
-            assert_eq!(d.ver[&2], if accept_main { NEW } else { OLD });
-        }
+    for during in [4, 3] {
+        let stop = StopRequest;
+        let pad = Pad::new(&stages);
+        pad.scenario.borrow_mut().restart_three = 1;
+        let mut checked_three = false;
+        let r = run_update_approved(|_| Ok(pad.open()), &stages, ID, &START, &mut |event| match event {
+            Event::Block { stage, done: 1, .. } if stage == during => stop.request(),
+            Event::Matched(3) => checked_three = true,
+            _ => {}
+        });
+        assert!(r.is_err());
+        let f = last_fault().unwrap();
+        assert_eq!((f.code, f.stage, f.state), ("stopped", Some(3), State::StageCommitted));
+        assert!(checked_three && stop_requested());
+        assert_eq!(pad.scenario.borrow().attempts, [4, 3, 3]);
+        let d = pad.dev.borrow();
+        assert_eq!((d.ver[&4], d.ver[&3]), (NEW_4, NEW));
+        assert_eq!(d.ver[&2], OLD);
     }
 }
 
@@ -505,30 +583,59 @@ fn stop_during_four_does_not_mask_a_fault_before_during_or_after_three() {
             "busy" => "component-in-use", "commit" => "link-error", "snapshot" => "not-kept", _ => "inconsistent-stages",
         });
         assert_ne!(f.state, State::Untouched);
-        assert_eq!(pad.scenario.borrow().attempts, if cause == "descriptor" { vec![2, 4] } else { vec![2, 4, 3] });
+        assert_eq!(pad.scenario.borrow().attempts, if cause == "descriptor" { vec![4] } else { vec![4, 3] });
     }
 }
 
 #[test]
-fn never_attempt_main_between_four_and_three_even_if_it_would_accept() {
+fn every_stage_is_fully_rehashed_between_last_data_and_commit_including_skipped_pages() {
     let _g = guard();
     let stages = fixtures();
     let pad = Pad::new(&stages);
-    pad.scenario.borrow_mut().accept_main_after_four = true;
-    pad.update().unwrap();
-    assert_eq!(pad.scenario.borrow().attempts, [2, 4, 3, 2]);
+    // The first application starts with one matching page; 3 must still
+    // hash the shared address again. Main's final padding page also matches.
+    pad.dev.borrow_mut().memory.insert(stages[1].addr, vec![4; 4096]);
+    let logs = pad.update().unwrap();
+    assert_eq!(pad.scenario.borrow().attempts, [4, 3, 2]);
+    for (log, index) in logs.iter().zip([1, 2, 0]) {
+        let part = &stages[index];
+        let count = part.len as usize / 4096;
+        let pages: Vec<_> = (0..count).map(|i| Op::BlockBegin(part.addr + i as u32 * 4096)).collect();
+        let hashes: Vec<_> = log.iter().filter(|op| matches!(op, Op::BlockBegin(_))).collect();
+        assert!(hashes.into_iter().eq(pages.iter().chain(&pages)));
+        assert!(log.ends_with(&[Op::Commit, Op::Reset(7)]));
+        assert_eq!(&log[log.len() - 2 - count..log.len() - 2], pages);
+        let writes = log.iter().filter(|op| matches!(op, Op::Data { .. })).count();
+        assert_eq!(writes, count - usize::from(part.stage != 3));
+    }
     pad.check_complete();
 }
 
 #[test]
-fn late_duplicate_cannot_authorize_a_deferred_begin() {
+fn lost_sixth_hash_in_either_application_or_main_never_retries_or_commits_it() {
+    let _g = guard();
+    let stages = fixtures();
+    for (i, stage) in [4, 3, 2].into_iter().enumerate() {
+        let pad = Pad::new(&stages);
+        pad.scenario.borrow_mut().lose_sixth_hash = Some(stage);
+        assert!(pad.update().unwrap_err().contains("sixth hash"));
+        let f = last_fault().unwrap();
+        assert_eq!((f.state, f.stage), (State::StagePartial, Some(stage)));
+        assert_eq!(pad.scenario.borrow().attempts, [4, 3, 2][..=i]);
+        assert_eq!(pad.scenario.borrow().commits, [4, 3, 2][..i]);
+        assert_eq!(pad.dev.borrow().resets as usize, i);
+    }
+}
+
+#[test]
+fn late_duplicate_cannot_authorize_begin_four() {
     let _g = guard();
     let stages = fixtures();
     let pad = Pad::new(&stages);
     pad.scenario.borrow_mut().duplicate_four = true;
-    pad.scenario.borrow_mut().change_after_query = Some((8, 4));
+    pad.scenario.borrow_mut().change_after_query = Some((5, 4));
     assert!(pad.update().unwrap_err().contains("duplicate"));
-    assert_eq!(pad.scenario.borrow().attempts, [2]);
+    assert!(pad.scenario.borrow().attempts.is_empty());
     assert_eq!(pad.dev.borrow().written, 0);
 }
 
@@ -548,15 +655,15 @@ fn first_hash_failure_after_an_earlier_commit_reports_the_new_begin() {
 }
 
 #[test]
-fn immediate_main_acceptance_uses_manifest_order_and_current_is_a_no_op() {
+fn manifest_order_is_preserved_but_not_the_install_order_and_current_is_a_no_op() {
     let _g = guard();
     let stages = fixtures();
     let pad = Pad::new(&stages);
-    pad.scenario.borrow_mut().accept_main = true;
     pad.update().unwrap();
-    assert_eq!(pad.scenario.borrow().commits, [2, 4, 3]);
+    assert_eq!(pad.scenario.borrow().commits, [4, 3, 2]);
+    assert!(stages.iter().map(|s| s.stage).eq([2, 4, 3]));
     let logs = run_update_approved(|_| Ok(pad.open()), &stages, ID, &FINISH, &mut |_| {}).unwrap();
-    assert_eq!(logs, [vec![Op::Info, Op::Query(2), Op::Query(4), Op::Query(3), Op::Reset(7)]]);
+    assert_eq!(logs, [vec![Op::Info, Op::Query(1), Op::Query(5), Op::Query(6), Op::Query(7), Op::Query(2), Op::Query(4), Op::Query(3), Op::Reset(7)]]);
     assert_eq!(pad.dev.borrow().begins, 3);
 }
 
@@ -615,11 +722,10 @@ fn lost_commit_ack_is_uncertain_and_never_restarts_the_update() {
 }
 
 #[test]
-fn final_return_after_manifest_order_must_recheck_four_even_when_main_and_three_match() {
+fn final_return_after_main_must_recheck_four_even_when_main_and_three_match() {
     let _g = guard();
     let stages = fixtures();
     let pad = Pad::new(&stages);
-    pad.scenario.borrow_mut().accept_main = true;
     let result = run_update_approved(|n| {
         if n == 3 {
             let mut d = pad.dev.borrow_mut();
@@ -631,7 +737,7 @@ fn final_return_after_manifest_order_must_recheck_four_even_when_main_and_three_
     assert!(result.is_err());
     let fault = last_fault().unwrap();
     assert_eq!((fault.code, fault.stage), ("not-kept", Some(4)));
-    assert_eq!(pad.scenario.borrow().attempts, [2, 4, 3]);
+    assert_eq!(pad.scenario.borrow().attempts, [4, 3, 2]);
 }
 
 #[test]
@@ -669,7 +775,6 @@ fn only_complete_start_or_target_tuples_pass_and_the_first_session_must_agree() 
                 let allowed = actual == START || actual == FINISH;
                 assert_eq!(series::preflight(ID.unwrap(), &stages, &actual).is_ok(), allowed, "{actual:?}");
                 let pad = Pad::new(&stages);
-                pad.scenario.borrow_mut().accept_main = true;
                 pad.dev.borrow_mut().ver.extend([(2, two), (4, four), (3, three)]);
                 if !allowed {
                     assert!(run_update_approved(|_| Ok(pad.open()), &stages, ID, &actual, &mut |_| {}).is_err());
@@ -684,17 +789,21 @@ fn only_complete_start_or_target_tuples_pass_and_the_first_session_must_agree() 
 }
 
 #[test]
-fn changed_snapshot_before_either_begin_stops_even_if_another_stage_changed() {
+fn changed_snapshot_before_each_begin_stops_even_if_another_stage_changed() {
     let _g = guard();
     let stages = fixtures();
-    for (after_query, stage, attempts) in [(3, 3, vec![]), (5, 2, vec![]), (6, 3, vec![2]), (8, 4, vec![2])] {
+    for (after_query, stage, attempts) in [
+        (3, 2, vec![]), (4, 3, vec![]), (5, 4, vec![]), // 2/3/4 before BEGIN(4)
+        (9, 2, vec![4]), (10, 4, vec![4]), (11, 3, vec![4]), // 2/4/3 before BEGIN(3)
+        (19, 4, vec![4, 3]), (20, 3, vec![4, 3]), (21, 2, vec![4, 3]), // 4/3/2 before BEGIN(2)
+    ] {
         let pad = Pad::new(&stages);
         pad.scenario.borrow_mut().change_after_query = Some((after_query, stage));
         assert!(pad.update().is_err());
         let fault = last_fault().unwrap();
         assert_eq!((fault.code, fault.stage), ("inconsistent-stages", Some(stage)));
         assert_eq!(pad.scenario.borrow().attempts, attempts);
-        assert_eq!(pad.dev.borrow().written, 0);
+        assert_eq!(pad.dev.borrow().written, 126 * attempts.len() as u32);
     }
 }
 
@@ -721,7 +830,7 @@ fn only_acknowledged_commits_can_advance_the_snapshot_on_restart() {
         } else {
             assert_eq!(fault.state, State::EarlierStagesDone);
         }
-        assert_eq!(pad.scenario.borrow().attempts, [2, 4]);
+        assert_eq!(pad.scenario.borrow().attempts, [4]);
     }
 }
 
@@ -749,16 +858,44 @@ fn partial_shared_stage_is_not_a_valid_starting_point() {
 }
 
 #[test]
-fn damage_detected_at_commit_stops_without_another_begin() {
+fn damage_detected_by_fresh_hash_stops_before_commit() {
     let _g = guard();
     let stages = fixtures();
-    let pad = Pad::new(&stages);
-    pad.scenario.borrow_mut().damage_block = Some(2);
-    assert!(pad.update().is_err());
-    let fault = last_fault().unwrap();
-    assert_eq!((fault.code, fault.stage, fault.state), ("commit-unexpected", Some(4), State::CommitUncertain));
-    assert_eq!(pad.dev.borrow().ver[&4], OLD_4);
-    assert_eq!(pad.scenario.borrow().attempts, [2, 4]);
+    for (i, stage) in [4, 3, 2].into_iter().enumerate() {
+        let pad = Pad::new(&stages);
+        pad.scenario.borrow_mut().damage_block = Some(i as u32 * 126 + 2);
+        assert!(pad.update().is_err());
+        let fault = last_fault().unwrap();
+        assert_eq!((fault.code, fault.stage, fault.state), ("verify-failed", Some(stage), State::StagePartial));
+        assert_eq!(fault.block_addr, Some(if stage == 2 { 0x1000_6000 } else { 0x1002_8000 }));
+        assert_eq!(pad.scenario.borrow().attempts, [4, 3, 2][..=i]);
+        assert_eq!(pad.scenario.borrow().commits, [4, 3, 2][..i]);
+        assert_eq!(pad.dev.borrow().resets as usize, i);
+    }
+}
+
+#[test]
+fn verification_rejects_changed_skipped_padding_and_status_nine_without_resending() {
+    let _g = guard();
+    let stages = fixtures();
+    for refused in [false, true] {
+        let pad = Pad::new(&stages);
+        let result = run_update_approved(|_| Ok(pad.open()), &stages, ID, &START, &mut |event| {
+            if matches!(event, Event::Block { stage: 2, done: 34, .. }) {
+                let mut d = pad.dev.borrow_mut();
+                if refused { d.k.hash = Some(9); }
+                else { d.memory.insert(0x1002_6000, vec![0; 4096]); }
+            }
+        });
+        assert!(result.is_err());
+        let f = last_fault().unwrap();
+        assert_eq!(f.state, State::StagePartial);
+        assert_eq!(f.code, if refused { "not-in-progress" } else { "verify-failed" });
+        assert_eq!(f.block_addr, Some(if refused { 0x1000_5000 } else { 0x1002_6000 }));
+        assert_eq!(pad.scenario.borrow().commits, [4, 3]);
+        assert_eq!(pad.dev.borrow().written, 126 + 126 + 33);
+        assert_eq!(pad.dev.borrow().resets, 2);
+    }
 }
 
 #[test]
@@ -776,7 +913,7 @@ fn series_status_9_is_never_auto_restarted() {
         let f = last_fault().unwrap();
         assert_eq!((f.code, f.status, f.state, f.stage), ("not-in-progress", Some(9), state, Some(4)));
         assert_eq!(pad.dev.borrow().resets, 0);
-        assert_eq!(pad.scenario.borrow().attempts, [2, 4]);
+        assert_eq!(pad.scenario.borrow().attempts, [4]);
     }
 }
 
@@ -853,8 +990,15 @@ fn real_image_interrupt_every_transmitted_block_and_stop() {
     let stages = plan(&data).unwrap();
     assert!(matches!(stages.release, series::Release::Merl5236));
     let reference = Pad::new(&stages);
-    reference.update().unwrap();
+    let logs = reference.update().unwrap();
     reference.check_complete();
+    // Additional non-erased pages from the PR #1 mismatch pattern. This is
+    // a fresh start, not a simulated resume or a dump of the old firmware.
+    let peer = Pad::new(&stages);
+    for i in 86..115 { peer.dev.borrow_mut().memory.insert(stages[1].addr + i * 4096, vec![0; 4096]); }
+    peer.update().unwrap();
+    peer.check_complete();
+    assert_eq!(peer.dev.borrow().written, 256);
     let blocks = reference.dev.borrow().written;
     assert_eq!(blocks, 227);
     let continued = Pad::new(&stages);
@@ -883,6 +1027,22 @@ fn real_image_interrupt_every_transmitted_block_and_stop() {
         }
     }
     eprintln!("MERL: {blocks} data blocks, {} simulated interruptions stopped without automatic recovery (with and without BEGIN 4 restart)", blocks * 4);
+    // Force all 34 main pages to need DATA, including the expansion page.
+    let apps = logs[..2].iter().flatten().filter(|op| matches!(op, Op::Data { .. })).count() as u32;
+    for i in 1..=34 {
+        for after in [false, true] {
+            let pad = Pad::new(&stages);
+            for page in 0..34 {
+                pad.dev.borrow_mut().memory.insert(stages[0].addr + page * 4096, vec![0xab; 4096]);
+            }
+            pad.scenario.borrow_mut().interrupt = Some((apps + i, after));
+            assert!(pad.update().unwrap_err().contains("simulated disconnect"));
+            let f = last_fault().unwrap();
+            assert_eq!((f.state, f.stage, f.block_addr), (State::StagePartial, Some(2), Some(stages[0].addr + (i - 1) * 4096)));
+            assert_eq!(pad.scenario.borrow().commits, [4, 3]);
+            assert_eq!(pad.dev.borrow().resets, 2);
+        }
+    }
     // The header can be changed without changing any component metadata.
     for index in [16, data.len() - 1] {
         data[index] ^= 1;

@@ -12,12 +12,25 @@ pub(super) const NAME: &str = "update-journal.json";
 pub(super) const STOP: &str = "update-in-progress";
 pub(super) const SYSTEM: &str = "/var/lib/xpadzap";
 
+// Historical one-off attempts are not available in this fork. Their records
+// still invalidate the original journal, even if a different one is missing.
+const RESERVATIONS: [&str; 5] = ["legacy-1914", "stage4-prefix", "stage4-five", "stage2-only", "stage2-ten"];
+
+fn require_no_recovery(dir: &Path, system: &Path) -> io::Result<()> {
+    for stem in RESERVATIONS {
+        require_absent(&system.join(format!("{stem}-used")))?;
+        require_absent(&dir.join(format!("{stem}-attempt.json")))?;
+        require_absent(&dir.join(format!("{stem}-result.json")))?;
+    }
+    Ok(())
+}
+
 // No identity or private details here. The marker outlives process locks
 // and must be visible even when another user selects a different XDG root.
 pub(super) fn interrupted(dir: &Path, system: &Path) -> Option<Value> {
     // Never surface an earlier 'untouched' fault as the latest state when a
     // later, separately journaled attempt could have transferred data.
-    if ["legacy-1914-used", "stage4-prefix-used", "stage4-five-used", "stage2-only-used", "stage2-ten-used"].iter().any(|m| require_absent(&system.join(m)).is_err()) {
+    if require_no_recovery(dir, system).is_err() {
         return Some(json!({"state":"unknown", "error":"A Series recovery may be active or partially programmed. The previous journal alone is not current. Preserve the separate recovery records. Do not disconnect during an update or retry."}));
     }
     read_record(dir, Some(system))
@@ -74,28 +87,12 @@ fn open_system(system: &Path, backing: impl FnOnce(&File) -> io::Result<u32>) ->
 
 fn check_storage(dir: &Path, system: &Path, backing: impl Fn(&File) -> io::Result<u32>) -> io::Result<File> {
     let shared = open_system(system, &backing)?;
+    require_no_recovery(dir, system)?;
     require_absent(&system.join(STOP))?;
     prepare_private(dir)?;
     writable_directory(dir, backing)?;
     require_absent(&dir.join(NAME))?;
     Ok(shared)
-}
-
-#[cfg(all(target_os = "linux", feature = "legacy-1914"))]
-pub(super) fn legacy_storage(dir: &Path, system: &Path, origin: super::legacy::Origin) -> io::Result<(File, File)> {
-    let shared = open_system(system, filesystem_type)?;
-    let private = writable_directory(dir, filesystem_type)?;
-    let stem = origin.stem();
-    require_absent(&system.join("stage2-ten-used"))?;
-    if origin != super::legacy::Origin::TenBlocks { require_absent(&system.join("stage2-only-used"))?; }
-    if !matches!(origin, super::legacy::Origin::MainOnly | super::legacy::Origin::TenBlocks) {
-        require_absent(&system.join("stage4-five-used"))?;
-        if origin != super::legacy::Origin::FiveBlocks { require_absent(&system.join("stage4-prefix-used"))?; }
-    }
-    for path in [system.join(format!("{stem}-used")), dir.join(format!("{stem}-attempt.json")), dir.join(format!("{stem}-result.json"))] {
-        require_absent(&path)?;
-    }
-    Ok((shared, private))
 }
 
 pub(super) fn require_storage(dir: &Path, system: &Path) -> io::Result<()> {
@@ -141,6 +138,7 @@ fn publish_update(dir: &Path, shared: &File, record: &Value) -> io::Result<()> {
 }
 
 pub(super) fn finish_update(dir: &Path, system: &Path) -> io::Result<()> {
+    require_no_recovery(dir, system)?;
     require_running(dir)?;
     if !fs::symlink_metadata(system.join(STOP))?.is_file() {
         return Err(io::Error::other("invalid system update marker"));
@@ -253,6 +251,25 @@ mod tests {
         assert_eq!(interrupted(&dir, &dir).unwrap()["state"], "unknown");
         assert_eq!(read(&dir).unwrap(), old);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_historical_record_alone_blocks_a_new_update() {
+        let root = std::env::temp_dir().join(format!("xpz-history-{}", std::process::id()));
+        let (system, dir) = (root.join("system"), root.join("data"));
+        fs::create_dir_all(&system).unwrap();
+        fs::create_dir(&dir).unwrap();
+        for stem in RESERVATIONS {
+            for path in [system.join(format!("{stem}-used")), dir.join(format!("{stem}-attempt.json")), dir.join(format!("{stem}-result.json"))] {
+                write_private(&path, "preserve").unwrap();
+                assert_eq!(interrupted(&dir, &system).unwrap()["state"], "unknown");
+                assert!(begin_simulated(&dir, &system, &json!({"state":"running"})).is_err());
+                assert!(!system.join(STOP).exists() && !dir.join(NAME).exists());
+                assert_eq!(fs::read_to_string(&path).unwrap(), "preserve");
+                fs::remove_file(path).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

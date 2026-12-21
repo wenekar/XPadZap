@@ -1,8 +1,10 @@
 [package]
 name = "xpadzap"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "XPadZap: Xbox controller firmware tool by NerdZap (Linux first, macOS later). Alpha. Writing firmware is compiled in only with --features flash."
+description = "XPadZap Series: independent Linux fork with experimental Xbox controller model 1914 support. Read-only by default."
+repository = "https://github.com/wenekar/XPadZap"
+publish = false
 license = "GPL-3.0-only"
 
 [dependencies]
@@ -18,8 +20,6 @@ libc = "0.2.191"
 [features]
 # Writing firmware is compiled in ONLY for the explicit test build: cargo build --features flash
 flash = []
-# Local Linux diagnostic for the legacy pre-data stop. Does not enable flash.
-legacy-1914 = []
 
 [profile.release]
 opt-level = "s"

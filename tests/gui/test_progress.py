@@ -1,4 +1,5 @@
 """Exercise the actual startup, confirmation, process signals, and completion UI with JSON fixtures."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -78,8 +79,8 @@ question = patch.object(QMessageBox, 'question', return_value=QMessageBox.Standa
 offer = dict(version='5.23.6', file=main.ONE_S_FILES['5.23.6'], downloaded=True, corrupt=False, direction='upgrade')
 one = dict(bus=1, address=2, vid='045e', pid='02ea', name='One S', code='CRET', level='verified',
            firmware='3.1', driver_missing=False, readable=True, offers=[offer])
-series = dict(one, pid='0b12', name='Series', code='MERL', level='limited', firmware='5.23',
-              offers=[dict(offer, file='target.bin', direction='same', downloaded=False)])
+series = dict(one, pid='0b12', name='Xbox Series X|S controller (model 1914)', code='MERL', level='limited', firmware='5.23', downgrade=False,
+              offers=[dict(offer, file=main.SERIES_FILE, direction='same', downloaded=False)])
 identity = 'ab' * 48
 one_check = ['version', '--device', '1:2:045e:02ea:3.1']
 series_check = ['version', '--device', '1:2:045e:0b12:5.23']
@@ -135,7 +136,7 @@ status, calls = {}, []
 
 def window(device=one, *, legacy=False, **extra):
     status.clear()
-    status.update(dict(devices=[device], fw_dir='/fw', version=main.APP_VERSION, protocol=1,
+    status.update(dict(devices=[device], fw_dir='/fw', version=main.APP_VERSION, protocol=2,
                        flash_enabled=True, interrupted=None), **extra)
     if legacy:
         status.pop('protocol')
@@ -206,7 +207,7 @@ def stopped(w):
 for device in (series, dict(series, level='verified'), dict(one, level='limited'),
                dict(one, level='unverified'), dict(one, code='MERL'), dict(one, pid='0b12')):
     w = window(device)
-    assert not w.requirements()[0] and 'Download only' in w.fw_drop.currentText()
+    assert not w.requirements()[0] and (not w.current_offer() or 'Download only' in w.fw_drop.currentText())
     if device == series:
         assert w.dl_btn.isEnabled() and 'experimental' in w.ctl_info.text()
         read(w, merl, expected=series_check)
@@ -217,7 +218,7 @@ for device in (series, dict(series, level='verified'), dict(one, level='limited'
 w = window(series, flash_enabled=False)
 w.dl_btn.click()
 w.start_download()
-assert calls == [['download', 'target.bin']]
+assert calls == [['download', main.SERIES_FILE]]
 w.dl_proc.finish(dict(ok=True))
 assert not w.start_b.isEnabled()
 w = window(flash_enabled=False)
@@ -229,7 +230,7 @@ assert 'identity' not in w.exact[main.dev_key(one)]
 # A previous 0.1.0 override could report a clear journal, then ignore --device.
 legacy = dict(legacy=True, version='0.1.0', catalogue={'source': 'built-in'}, usb_error='')
 for mismatch in (dict(version='old'), dict(version=None), dict(flash_enabled=1), legacy, dict(legacy, flash_enabled=False),
-                 *(dict(protocol=p) for p in (None, False, True, 0, 2, 1.0, '1', [], {}))):
+                 *(dict(protocol=p) for p in (None, False, True, 0, 1, 3, 2.0, '2', [], {}))):
     w = window(**mismatch)
     with patch.object(main.PadTester, 'exec') as tester:
         w.open_tester()
@@ -403,7 +404,7 @@ for previous in ('running', 'failed', 'unverified'):
     with patch.object(main, 'PadTester') as tester:
         for bad in ({k: v for k, v in clear.items() if k != 'interrupted'}, dict(clear, interrupted=False),
                     dict(clear, interrupted={'state': 'done'}), dict(clear, version='old'), dict(clear, flash_enabled=1),
-                    {k: v for k, v in clear.items() if k != 'protocol'}, dict(clear, protocol=True), dict(clear, protocol=2)):
+                    {k: v for k, v in clear.items() if k != 'protocol'}, dict(clear, protocol=True), dict(clear, protocol=1)):
             status.clear()
             status.update(bad)
             w.poll_status()
@@ -418,8 +419,8 @@ for previous in ('running', 'failed', 'unverified'):
         assert w.interrupted is None and w.resume_lbl.isHidden() and w.test_b.isEnabled() and not w.exact_lbl.isHidden()
 w = ready()
 for raw in (b'private-status-detail', b'[]', b'private-status-detail',
-            b'{"devices":[],"version":"0.1.0","protocol":1,"flash_enabled":false,"interrupted":{},"interrupted":null}',
-            b'{"devices":[],"version":"0.1.0","protocol":0,"protocol":1,"flash_enabled":false,"interrupted":null}'):
+            b'{"devices":[],"version":"0.2.0","protocol":2,"flash_enabled":false,"interrupted":{},"interrupted":null}',
+            b'{"devices":[],"version":"0.2.0","protocol":1,"protocol":2,"flash_enabled":false,"interrupted":null}'):
     p = Engine(w)
     p.output, p.code, p.exit_status = raw, 0, Engine.ExitStatus.NormalExit
     w.status_done(p)
@@ -690,3 +691,258 @@ for detail in ('private-error-detail', 'private-reply-detail', '/private/trace-p
     assert detail in message and detail in w.resume_lbl.text() and detail not in str(logs)
 assert 'private-info-detail' not in str(logs) and identity not in str(logs)
 print('ok    private query, fault and trace details stay out of ordinary GUI logs')
+
+# Protocol 2 Series 1914. Keep this fixture independent of the GUI's pinned plan.
+series_file = 'MERL_045E_0B12_v_5_23_6_0_h_jC-y7nRWRtQCHQCyi2rv6xtQpgikM6JG0r6lYE3A5pM=.bin'
+series_offer = dict(offer, file=series_file, from_catalogue=False)
+source = dict(series, firmware='5.9', offers=[series_offer])
+source_check = ['version', '--device', '1:2:045e:0b12:5.9', '--for-confirmation']
+source_parts = [dict(stage=2, version='5.9.2709'), dict(stage=4, version='5.9.328'), dict(stage=3, version='5.9.2709')]
+source_read = dict(merl, version='5.9.2709', parts=source_parts)
+series_stages = [dict(stage=2, addr='0x10005000', bytes=139264, version='5.23.6'),
+                 dict(stage=4, addr='0x10027000', bytes=516096, version='5.23.330'),
+                 dict(stage=3, addr='0x10027000', bytes=516096, version='5.23.6')]
+series_manual = dict(ok=True, version='5.23.6', device='045e:0b12', stages=series_stages,
+                     notes=['Approved file, checksum and layout. This is not a device preflight.'])
+
+
+def series_stream(order=(4, 3, 2), restart=True):
+    digest = base64.urlsafe_b64decode('jC-y7nRWRtQCHQCyi2rv6xtQpgikM6JG0r6lYE3A5pM=').hex()
+    events = [dict(event='plan', code='MERL', model=source['name'], file=series_file, sha256=digest,
+                   direction='upgrade', unverified=True, dry_run=False, stages=series_stages,
+                   **{'from': '5.9.2709', 'to': '5.23.6'})]
+    committed = []
+    numbers = {2: 1, 4: 2, 3: 3}
+    for n, stage in enumerate(([None] if restart else []) + list(order) + ['done'], 1):
+        if n > 1:
+            events.append(dict(event='waiting', text='Waiting for the controller to restart'))
+        events.append(dict(event='session', n=n))
+        for part in numbers:
+            if part in committed:
+                events.append(dict(event='matched', stage=part, stage_no=numbers[part], stage_count=3))
+        if stage == 'done':
+            break
+        events.append(dict(event='info', text='Checking component versions'))
+        if stage is None:
+            continue  # restart before any DATA or COMMIT
+        total = 34 if stage == 2 else 126
+        events.extend(dict(event='block', stage=stage, stage_no=numbers[stage], stage_count=3, done=i, total=total)
+                      for i in range(1, total + 1))
+        committed.append(stage)
+    events.append(dict(event='verify', stages=3, usb_version='5.23', expected='5.23', ok=True, restored=True,
+                       commits_acknowledged=3, parts=merl['parts']))
+    events.append(dict(ok=True, verified=True, restored=True, unchanged=False, version='5.23.6', sessions=n,
+                       data_blocks=227, commits_acknowledged=3))
+    return events
+
+
+def series_ready(device=source):
+    w = window(device)
+    assert not w.ack_cb.isEnabled() and 'independent recovery' in w.ack_label.text()
+    read(w, source_read, expected=source_check)
+    assert w.ack_cb.isEnabled() and not w.start_b.isEnabled()
+    w.ack_cb.click()
+    return w
+
+
+def series_launch(w=None, path='/fw/' + series_file, address=2):
+    w = w or series_ready()
+    assert w.requirements()[0] and w.start_b.isEnabled() and 'Experimental' in w.start_b.text()
+    w.start_b.click()
+    assert question.call_count == 1 and question.call_args.args[-1] == QMessageBox.StandardButton.No
+    for phrase in ('Series 1914', '5.9.2709', '5.23.6', 'six', 'not a one-pass', 'independent recovery', 'awake'):
+        assert phrase in question.call_args.args[2]
+    assert calls[-1] == ['flash', path, '--expect', '5.23.6', '--confirmed-device', f'1:{address}:0b12:5.9.2709:stdin-v1',
+                         '--experimental-series-1914', '--allow-unverified']
+    assert w.flash_proc.sent == identity.encode() and w.flash_proc.closed and not w.exact
+    assert identity not in str(calls) + str(logs) + str(question.call_args)
+    return w, w.flash_proc
+
+
+for proof in (None, identity):
+    w = window(source)
+    read(w, dict(source_read, protection_unavailable=True, identity=proof), expected=source_check)
+    assert 'identity' not in w.exact[main.dev_key(source)]
+    assert not w.ack_cb.isEnabled() and not w.start_b.isEnabled()
+    assert '/var/lib/xpadzap' in w.ctl_info.text() and 'write protection' in w.requirements()[1]
+    w.start_install()
+    assert not question.called and calls == [source_check]
+print('ok    unavailable write protection blocks even a contradictory Series proof')
+
+need_download = dict(source, offers=[dict(series_offer, downloaded=False)])
+for events in ([], [dict(ok=1)], [dict(ok=True), dict(error='failed')], [dict(done=400, total=400)]):
+    w = series_ready(need_download)
+    w.dl_btn.click()
+    w.dl_proc.finish(*events)
+    assert critical.called and w.pbar.value() < 100 and not w.start_b.isEnabled()
+    assert calls == [source_check, ['download', series_file]]
+w = series_ready(need_download)
+assert w.dl_btn.isEnabled() and not w.start_b.isEnabled()
+w.dl_btn.click()
+assert calls == [source_check, ['download', series_file]]
+w.dl_proc.emit_json(done=200, total=400)
+assert w.pbar.value() == 50 and not w.start_b.isEnabled()
+status['devices'] = [source]
+w.dl_proc.finish(dict(done=400, total=400), dict(ok=True))
+w, p = series_launch(w)
+*steps, checked, result = series_stream()
+last = 0
+for event in steps + [checked]:
+    p.emit_json(**event)
+    assert not w.flash_error and last <= w.pbar.value() < 100
+    last = w.pbar.value()
+    if event.get('done') == 1:
+        step = (4, 3, 2).index(event['stage']) + 1
+        assert f"Part {step} of 3 (stage {event['stage']})" in w.stage_lbl.text() and w.stage_cur == event['stage_no']
+        assert f"part {step} of 3" in w.status_lbl.text()
+assert last == 99 and w.stage_lbl.text().count('version matched') == 3
+p.finish(result)
+assert w.dash_title.text() == 'Update finished' and w.pbar.value() == 100 and not critical.called
+assert w.dash_test_b.isEnabled() and 'Input device returned' in w.status_lbl.text()
+assert '3 commits acknowledged, 227 data blocks sent in 5 sessions' in str(logs)
+assert '5.23.330' in w.stage_lbl.text() and '3 commits' in w.stage_lbl.text()
+print('ok    pinned Series download, exact consent, stdin proof and deferred 4/3/2 update with restart and ordered verification')
+
+w = window(source)
+status['devices'] = [dict(source, address=8)]
+read(w, dict(source_read, address=8), expected=source_check)
+w.ack_cb.click()
+w.man_cb.blockSignals(True)
+w.man_cb.setChecked(True)
+w.man_cb.blockSignals(False)
+manual_path = '/chosen folder/' + series_file
+for name, reply in [(series_file, dict(series_manual, device='045e:02ea')), (new_file, series_manual),
+                    ('renamed.bin', series_manual), (series_file, dict(series_manual, version='5.23.7')),
+                    (series_file, dict(series_manual, stages=series_stages[1:] + series_stages[:1])),
+                    (series_file, dict(series_manual, stages=[dict(stage=1), *series_stages])),
+                    (series_file, dict(series_manual, stages=[*series_stages[:2], dict(series_stages[2], bytes=4096)]))]:
+    browse(w, '/selected/' + name).finish(reply)
+    w.start_install()
+    assert not question.called and not w.start_b.isEnabled() and not w.manual_result['ok']
+browse(w, manual_path).finish(series_manual)
+w, p = series_launch(w, path=manual_path, address=8)
+p.finish(*series_stream(restart=False))
+assert w.pbar.value() == 100 and not critical.called
+print('ok    Series manual file requires original name and writable manifest, binding to the checked return address')
+
+for delta in (dict(downgrade=True), dict(downgrade=0), dict(level='verified'), dict(level='unverified'),
+              dict(code='CRET'), dict(pid='02ea'), dict(name='Elite'), dict(firmware='5.23'), dict(firmware='5.13')):
+    device = dict(source, **delta)
+    w = window(device)
+    read(w, source_read, expected=['version', '--device', main.device_selection(device)])
+    w.ack_cb.setChecked(True)
+    w.start_install()
+    assert not question.called and not w.start_b.isEnabled() and not w.ack_cb.isEnabled()
+for delta in (dict(restored=False), dict(unfinished=True), dict(unfinished=0), dict(code='CRET'), dict(bus=2),
+              dict(identity=None), dict(identity='A' * 96), dict(identity='f' * 95), dict(version='5.9.2708'),
+              dict(parts=source_parts[::-1]), dict(parts=source_parts[:2]), dict(parts=merl['parts']),
+              dict(parts=[source_parts[0], merl['parts'][1], merl['parts'][2]]),
+              dict(parts=[source_parts[0], dict(stage=4, version='5.9.329'), source_parts[2]]),
+              dict(parts=[*source_parts[:2], dict(stage=3, version='0.0.0')])):
+    w = window(source)
+    read(w, dict(source_read, **delta), expected=source_check)
+    assert not w.ack_cb.isEnabled()
+    w.ack_cb.setChecked(True)
+    w.start_install()
+    assert not question.called and not w.start_b.isEnabled()
+for delta in (dict(file=new_file), dict(file=series_file.replace('jC-', 'xC-')), dict(version='5.24.6'),
+              dict(corrupt=True), dict(downloaded=1)):
+    w = series_ready(dict(source, offers=[dict(series_offer, **delta)]))
+    w.start_install()
+    assert not question.called and not w.start_b.isEnabled()
+w = window(source, flash_enabled=False)
+read(w, source_read, expected=source_check[:-1])
+assert not w.ack_cb.isEnabled() and 'identity' not in w.exact[main.dev_key(source)]
+for change in (dict(flash_enabled=False), dict(protocol=1), dict(interrupted={'state': 'running'}),
+               dict(devices=[source, dict(one, address=3)]), dict(devices=[dict(source, address=7)]),
+               dict(devices=[dict(source, downgrade=True)])):
+    w = series_ready()
+    def invalidate(*args):
+        status.update(change)
+        w.poll_status()
+        return QMessageBox.StandardButton.Yes
+    question.side_effect = invalidate
+    w.start_install()
+    question.side_effect = None
+    assert calls == [source_check] and not w.exact.get(main.dev_key(source), {}).get('identity')
+print('ok    Series source, proof, status, model, file, protocol and confirmation changes fail closed')
+
+# A timer can start a status process inside the nested confirmation dialog.
+for outcome in ('unchanged', 'replaced', 'failed', 'interrupted', 'expired', 'suspend', 'shutdown'):
+    w = series_ready()
+    def poll_during_dialog(*args):
+        with patch.object(Engine, 'start', lambda self, program, args: setattr(self, 'running', True)):
+            w.poll_status()
+        return QMessageBox.StandardButton.Yes
+    question.side_effect = poll_during_dialog
+    with patch.object(main.time, 'clock_gettime', return_value=100.0) as clock:
+        w.start_install()
+        clock.assert_called_once_with(main.time.CLOCK_BOOTTIME)
+    question.side_effect = None
+    assert calls == [source_check] and w.pending_install and w.flash_proc is None
+    if outcome == 'replaced':
+        status['devices'] = [dict(source, address=22)]
+    elif outcome == 'interrupted':
+        status['interrupted'] = dict(state='running')
+    elif outcome == 'expired':
+        w.pending_install = (0, w.pending_install[1])
+    elif outcome == 'shutdown':
+        w.quit_after = True
+    with patch.object(main.time, 'clock_gettime', return_value=7300.0 if outcome == 'suspend' else 101.0):
+        w.status_proc.finish(status, code=int(outcome == 'failed'))
+    assert w.pending_install is None
+    if outcome == 'unchanged':
+        assert question.call_count == 1 and w.flash_proc.sent == identity.encode()
+        w.flash_proc.finish(*steps, checked, result)
+        assert w.pbar.value() == 100
+    else:
+        assert calls == [source_check] and w.flash_proc is None
+print('ok    a pending poll delays consent only until fresh matching status, never across shutdown, suspend or expiry')
+
+w = series_ready()
+with patch.object(main.time, 'clock_gettime', side_effect=[100.0, 7300.0]):
+    w.start_install()
+assert w.flash_proc.closed and not w.flash_proc.sent and not w.flash_confirmed
+w.flash_proc.finish(dict(error='missing or invalid device confirmation'), code=2)
+stopped(w)
+print('ok    suspend during engine startup closes the pipe without proof')
+
+w, p = series_launch()
+status['interrupted'] = dict(state='running', to=NEW)
+fault = dict(code='bad-reply', stage=4, controller_state='part-partially-written', detail='private fault')
+p.finish(*steps[:2], dict(event='trace', path='/private/trace-path'), dict(event='fault', fault=fault),
+         dict(error='private failure', fault=fault, record_saved=False), code=1)
+message = stopped(w)
+assert 'Could not save' in message and 'may still be running' in w.resume_lbl.text()
+for detail in ('Could not save', 'private fault', 'private failure', '/private/trace-path', 'stage 4'):
+    assert detail in w.resume_lbl.text()
+assert 'private fault' not in str(logs) and '/private/trace-path' not in str(logs)
+print('ok    active journal warning and unsaved local fault details both survive polling')
+
+for delta in (dict(unverified=False), dict(unverified=1), dict(model='One S'), dict(code='CRET'), dict(sha256='0' * 64),
+              dict(file=new_file), dict(dry_run=True), dict(stages=series_stages[::-1]), {'from': '5.9.2708'}):
+    w, p = series_launch()
+    p.finish(dict(steps[0], **delta), *steps[1:], checked, result)
+    stopped(w)
+for order in ((2, 4, 3), (4, 2, 3), (3, 4, 2)):
+    w, p = series_launch()
+    p.finish(*series_stream(order))
+    stopped(w)
+for kind, stage, change in [('matched', 4, dict(stage=2, stage_no=1)), ('matched', 3, dict(stage_no=2)),
+                            ('block', 4, dict(stage_no=1)), ('block', 3, dict(total=34)), ('block', 2, dict(stage_no=3))]:
+    index = next(i for i, event in enumerate(steps) if event['event'] == kind and event['stage'] == stage)
+    for replacement in ([], [dict(steps[index], **change)]):
+        w, p = series_launch()
+        p.finish(*steps[:index], *replacement, *steps[index+1:], checked, result)
+        stopped(w)
+for suffix in ([result], [checked], [checked, result, result], [dict(unchanged, version=NEW)],
+               [dict(checked, parts=source_parts), result], [dict(checked, parts=merl['parts'][::-1]), result],
+               [dict(checked, commits_acknowledged=2), dict(result, commits_acknowledged=2)],
+               [dict(checked, restored=False), result], [dict(checked, ok=False), result],
+               [checked, dict(result, unchanged=True)], [checked, dict(result, commits_acknowledged=1)],
+               [checked, dict(result, data_blocks=287)], [checked, dict(result, sessions=4)],
+               [checked, dict(result, verified=False)], [checked, dict(result, restored=False)]):
+    w, p = series_launch()
+    p.finish(*steps, *suffix)
+    stopped(w)
+print('ok    no Series green result for reordered writes, wrong manifest indices, lost matches, incomplete checks or contradictory totals')

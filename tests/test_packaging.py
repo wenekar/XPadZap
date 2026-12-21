@@ -20,7 +20,7 @@ class Packaging(unittest.TestCase):
         for directory in ('app', 'packaging', 'tools/PyInstaller/archive', 'target'):
             (self.root / directory).mkdir(parents=True)
         shutil.copy(ROOT / 'app/xpadzap-gui.spec', self.root / 'app')
-        (self.root / 'app/main.py').write_text('APP_VERSION = "1.2.3"\nENGINE_PROTOCOL = 1\n')
+        (self.root / 'app/main.py').write_text('APP_VERSION = "1.2.3"\nENGINE_PROTOCOL = 2\n')
         (self.root / 'Cargo.toml').write_text('version = "1.2.3"\n')
         self.script('packaging/check-glibc-floor.sh', '#!/bin/sh\ntest -s "$1"')
         self.script('tools/rustup', '#!/bin/sh\nexit 0')
@@ -69,7 +69,7 @@ class Packaging(unittest.TestCase):
         path.chmod(0o755)
 
     def engine(self, name, enabled, version='1.2.3'):
-        self.capabilities(name, json.dumps({'flash_enabled': enabled, 'version': version, 'protocol': 1}))
+        self.capabilities(name, json.dumps({'flash_enabled': enabled, 'version': version, 'protocol': 2}))
 
     def capabilities(self, name, info):
         self.script(name, f'''#!/bin/sh
@@ -96,7 +96,7 @@ echo '{info}'
             self.assertIs(info['flash_enabled'], variant == 'flash')
             self.assertEqual(info['version'], '1.2.3')
             self.assertIs(type(info['protocol']), int)
-            self.assertEqual(info['protocol'], 1)
+            self.assertEqual(info['protocol'], 2)
             self.assertEqual(info['sha256'], hashlib.sha256(expected).hexdigest())
         self.assertFalse((self.root / 'app/xpadzap-core').exists())
 
@@ -118,7 +118,7 @@ echo '{info}'
         for features in ('', 'flash'):
             variant = features or 'readonly'
             legacy = json.dumps({'flash_enabled': bool(features), 'version': '1.2.3'})
-            for value in (None, 'null', 'true', 'false', '1.0', '"1"', '0', '2', '0,"protocol":1'):
+            for value in (None, 'null', 'true', 'false', '2.0', '"2"', '0', '1', '3', '0,"protocol":2'):
                 with self.subTest(variant=variant, protocol=value):
                     info = legacy if value is None else legacy[:-1] + ',"protocol":' + value + '}'
                     self.capabilities('target/xpadzap-' + variant, info)
@@ -128,7 +128,7 @@ echo '{info}'
 
     def test_engine_protocol_must_match_the_gui(self):
         self.engine('target/xpadzap-readonly', False)
-        (self.root / 'app/main.py').write_text('APP_VERSION = "1.2.3"\nENGINE_PROTOCOL = 2\n')
+        (self.root / 'app/main.py').write_text('APP_VERSION = "1.2.3"\nENGINE_PROTOCOL = 3\n')
         self.assertNotEqual(self.build('build-gui.sh').returncode, 0)
         self.assertFalse((self.root / 'bundler-called').exists())
 

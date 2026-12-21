@@ -21,6 +21,114 @@ fn readback() -> Readback {
     Readback { probe, reset: Ok(()), returned: Ok(controller(7)) }
 }
 
+fn series_source(address: u8) -> usb::Found { usb::Found { bcd: 0x0509, ..controller(address) } }
+
+fn source_readback() -> Readback {
+    let mut read = readback();
+    read.returned = Ok(series_source(7));
+    let info = read.probe.info.as_mut().unwrap();
+    info.resize(60, 0);
+    info[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    for (part, build) in read.probe.stages.iter_mut().zip([2709, 328, 2709]) {
+        part.ver = Some((5, 9, build));
+        part.raw = vec![1, 0, part.stage as u8, 0, 0, 0, 5, 0, 9, 0];
+        part.raw.extend(build.to_le_bytes());
+    }
+    read
+}
+
+#[test]
+fn confirmation_requires_protection_but_diagnostics_still_report_the_version() {
+    let mut result = json!({"ok":true, "version":"5.9.2709", "restored":true});
+    check_confirmation_storage(&mut result, || panic!("ordinary checks must not prepare storage"));
+    result["identity"] = json!("proof");
+    check_confirmation_storage(&mut result, || Ok(()));
+    assert_eq!(result["identity"], "proof");
+    check_confirmation_storage(&mut result, || Err(std::io::Error::other("storage unavailable")));
+    assert_eq!(result, json!({"ok":true, "version":"5.9.2709", "restored":true, "protection_unavailable":true}));
+}
+
+#[test]
+fn version_result_series_confirmation_binds_the_exact_source_and_returned_device() {
+    let selection = DeviceSelection::parse("1:5:045e:0b12:5.9").unwrap();
+    for (selected, confirm) in [(None, false), (Some(selection), false), (Some(selection), true)] {
+        let result = version_result(&[series_source(5)], selected, confirm, |d, plan| {
+            assert_eq!(d.address, 5);
+            assert!(plan.iter().map(|s| s.stage).eq([2, 4, 3]));
+            Ok(source_readback())
+        });
+        assert!(result["ok"] == true && result["restored"] == true && result["unfinished"] == false);
+        assert!(result["code"] == "MERL" && result["bus"] == 1 && result["address"] == 7);
+        assert_eq!(result["parts"], json!([{"stage":2,"version":"5.9.2709"}, {"stage":4,"version":"5.9.328"},
+            {"stage":3,"version":"5.9.2709"}]));
+        if confirm && cfg!(feature = "flash") {
+            let proof = result["identity"].as_str().unwrap();
+            assert_eq!(proof.len(), 96);
+            let args = ["fw", "--expect", "5.23.6", "--confirmed-device", "1:7:0b12:5.9.2709:stdin-v1",
+                "--allow-unverified", "--experimental-series-1914"];
+            let c = crate::parse_flash_with_input(&args, proof.as_bytes()).unwrap().confirmation.unwrap();
+            assert!(c.matches(&series_source(7)));
+            for other in [series_source(5), controller(7), one_s(7),
+                usb::Found { bus: 2, ..series_source(7) },
+                usb::Found { ports: vec![3], ..series_source(7) },
+                usb::Found { serial: None, ..series_source(7) },
+                usb::Found { serial: Some("another".into()), ..series_source(7) },
+            ] {
+                assert!(!c.matches(&other));
+            }
+        } else {
+            assert!(result.get("identity").is_none());
+        }
+    }
+}
+
+#[test]
+fn series_confirmation_rejects_short_info_wrong_protocol_and_extended_source_replies() {
+    let selected = DeviceSelection::parse("1:5:045e:0b12:5.9");
+    for case in 0..6 {
+        let mut read = source_readback();
+        let info = read.probe.info.as_mut().unwrap();
+        match case {
+            0 => info.truncate(8),
+            1 => info[2] = 1,
+            2 => info[9] = 8,
+            i => read.probe.stages[i - 3].raw.push(0),
+        }
+        let result = version_result(&[series_source(5)], selected, true, |_, _| Ok(read));
+        assert!(result["ok"] == false && result["restored"] == true && result.get("identity").is_none());
+    }
+}
+
+#[test]
+fn version_result_series_never_confirms_current_unknown_partial_or_unrestored_devices() {
+    let target = DeviceSelection::parse("1:5:045e:0b12:5.23");
+    let current = version_result(&[controller(5)], target, true, |_, _| Ok(readback()));
+    assert!(current["ok"] == true && current["unfinished"] == false && current.get("identity").is_none());
+    let selected = DeviceSelection::parse("1:5:045e:0b12:5.9");
+    let check = |read| version_result(&[series_source(5)], selected, true, |_, _| Ok(read));
+    for (i, wrong) in [(0, (5, 9, 2708)), (1, (5, 9, 329)), (2, (0, 0, 0)), (2, (5, 23, 6))] {
+        let mut read = source_readback();
+        read.probe.stages[i].ver = Some(wrong);
+        let result = check(read);
+        assert!(result["unfinished"] == true && result.get("identity").is_none());
+    }
+    let mut missing = source_readback();
+    missing.probe.stages.pop();
+    let mut failed = source_readback();
+    failed.probe.error = Some("query failed".into());
+    for read in [missing, failed, Readback { reset: Err("failed reset".into()), ..source_readback() },
+        Readback { returned: Err("no input".into()), ..source_readback() }] {
+        let result = check(read);
+        assert!(result["ok"] == false && result.get("identity").is_none());
+    }
+    for replacement in [controller(7), series_source(0), usb::Found { serial: None, ..series_source(7) },
+        usb::Found { serial: Some("other".into()), ..series_source(7) }, usb::Found { ports: vec![3], ..series_source(7) },
+        usb::Found { readable: false, ..series_source(7) }, usb::Found { bus: 2, ..series_source(7) }] {
+        let result = check(Readback { returned: Ok(replacement), ..source_readback() });
+        assert!(result.get("identity").is_none());
+    }
+}
+
 #[test]
 fn check_series_options_requires_device_specific_consent_and_serial_before_writing() {
     let target = (5, 23, 6);
@@ -115,15 +223,35 @@ fn confirmed_device_cannot_be_reselected_after_the_dialog() {
     }
     assert!(Confirmation::issue(&controller(5), &controller(7), source).is_none());
     assert!(Confirmation::issue(&original, &returned, (5, 24, 6)).is_none());
-    for field in ["1:8:02ea:5.23.6:stdin-v1", "2:7:02ea:5.23.6:stdin-v1", "1:7:02ea:5.23.7:stdin-v1"] {
+    for field in ["1:8:02ea:5.23.6:stdin-v1", "2:7:02ea:5.23.6:stdin-v1", "1:7:02ea:3.1.1221:stdin-v1"] {
         let mut changed = args;
         changed[4] = field;
         let c = crate::parse_flash_with_input(&changed, proof.as_bytes()).unwrap().confirmation.unwrap();
         assert!(!c.matches(&returned));
     }
+    assert!(Confirmation::from_input(1, 7, 0x02ea, (5, 23, 7), proof.as_bytes()).is_err());
     let mixed = format!("{}{}", &proof[..32], &fresh[32..]);
     let c = crate::parse_flash_with_input(&args, mixed.as_bytes()).unwrap().confirmation.unwrap();
     assert!(!c.matches(&returned));
+}
+
+#[test]
+fn check_series_commits_requires_three_ordered_acknowledgments_on_their_own_handles() {
+    use proto::Op::{Begin, Commit, Reset};
+    let begin = |stage| Begin { stage, addr: 0, len: 0, ver: (5, 23, 6) };
+    let logs = |order: &[u32]| order.iter().map(|&s| vec![begin(s), Commit, Reset(7)]).collect::<Vec<_>>();
+    let mut good = logs(&[4, 3, 2]);
+    good.insert(0, vec![begin(4), Reset(7)]); // restart, not a commit
+    good.push(vec![proto::Op::Query(2), Reset(7)]);
+    assert!(check_series_commits(&good).is_ok());
+    for order in [&[][..], &[4, 3], &[2, 4, 3], &[4, 2, 3], &[4, 4, 2], &[4, 3, 2, 2]] {
+        assert!(check_series_commits(&logs(order)).is_err());
+    }
+    for invalid in [vec![Commit], vec![begin(4), Reset(7), Commit], vec![begin(4), Commit, Commit]] {
+        let mut bad = good.clone();
+        bad[1] = invalid;
+        assert!(check_series_commits(&bad).is_err());
+    }
 }
 
 #[test]

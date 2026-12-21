@@ -87,6 +87,23 @@ fn both_builtin_one_s_files_report_only_the_checked_writable_plan() {
 }
 
 #[test]
+#[ignore = "requires MERL 5.23.6 in XPADZAP_FW_DIR"]
+fn inspect_manual_merl_reports_only_writable_stages_in_manifest_order() {
+    let dir = std::env::var_os("XPADZAP_FW_DIR").unwrap();
+    let device = usb::Found { pid: 0x0b12, bcd: 0x0509, ..one_s(5) };
+    let file = known::model_for_pid(device.pid).unwrap().fws[0].file;
+    let data = std::fs::read(std::path::Path::new(&dir).join(file)).unwrap();
+    let result = inspect_manual(file, &data, &[device], None);
+    assert!(result["ok"] == true && result["device"] == "045e:0b12" && result["version"] == "5.23.6");
+    assert_eq!(result["stages"], json!([
+        {"stage":2,"addr":"0x10005000","bytes":0x22000,"version":"5.23.6"},
+        {"stage":4,"addr":"0x10027000","bytes":0x7e000,"version":"5.23.330"},
+        {"stage":3,"addr":"0x10027000","bytes":0x7e000,"version":"5.23.6"}
+    ]));
+    assert_eq!(inspect_manual(file, &data, &[one_s(5)], None)["ok"], false);
+}
+
+#[test]
 fn device_selection_requires_canonical_status_fields() {
     assert!(selected().matches(&one_s(5)));
     assert!(DeviceSelection::parse("255:127:045e:0b12:5.23").is_some());

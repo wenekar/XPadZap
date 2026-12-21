@@ -1,5 +1,5 @@
-//! Model 1914, MERL 5.23.6. The manifest order is 2, 4, 3. Only 2 may be
-//! deferred, and only on the 5.9.2709 path reported in XPadZap PR #1.
+//! Model 1914, MERL 5.23.6. Keep manifest order 2, 4, 3 for snapshots.
+//! Stage 2 grows by one page, so install both applications first (xboxctl PR 21).
 //! Decisions are made from fresh replies, never a journal or a global done set.
 use super::{image, Plan, PlanStage, Version};
 use crate::known;
@@ -35,22 +35,38 @@ pub(super) fn check_partition(stage: u32, raw: &[u8], finished: bool) -> Result<
     Ok(())
 }
 
-pub(super) fn check_main_info(info: &[u8]) -> Result<(), String> {
-    if info.get(2..4) != Some(&[2,0]) || info.get(8..12) != Some(&4096u32.to_le_bytes()) {
-        return Err("expected Series protocol 2 and 4096-byte maximum write".into());
+// Captured 5.9 replies, including the return from COMMIT(4), have no
+// extension. Never silently discard an unexplained tail before COMMIT(3).
+pub(super) fn check_old_reply(stage: u32, raw: &[u8]) -> Result<(), String> {
+    if raw.len() != 14 { return Err(format!("expected 14-byte Series 5.9 version reply for stage {stage}")); }
+    Ok(())
+}
+
+pub(super) fn check_protocol(info: &[u8]) -> Result<(), String> {
+    if info.len() != 60 || info[2..4] != [2, 0] || info[8..12] != 4096u32.to_le_bytes() {
+        return Err("expected 60-byte Series info with protocol 2 and 4096-byte maximum write".into());
     }
     Ok(())
 }
 
-pub(super) fn check_other_partitions<L: super::Link>(s: &mut super::Session<L>) -> Result<(), String> {
+// GUI confirmation uses query-only stages (no image data). Apply the same
+// wire-shape requirements as the subsequent, independent write preflight.
+pub(crate) fn check_confirmation(probe: &super::ProbeResult) -> Result<(), String> {
+    check_protocol(probe.info.as_deref().unwrap_or_default())?;
+    for part in &probe.stages { check_old_reply(part.stage, &part.raw)?; }
+    Ok(())
+}
+
+pub(super) fn check_other_partitions<L: super::Link>(s: &mut super::Session<L>, defer_stop: bool) -> Result<(), String> {
     for stage in [1u32,5,6,7] {
-        if super::stop_requested() { return Err("stopped during layout check".into()); }
+        if !defer_stop && super::stop_requested() { return s.fail("stopped", "stopped during layout check".into(), None); }
+        s.cur_stage = Some(stage);
         let r = s.query_raw(stage)?;
         if stage == 1 {
-            check_partition(1, &r, false)?;
+            if let Err(e) = check_partition(1, &r, false) { return s.fail("inconsistent-stages", e, None); }
         } else if !r.starts_with(&[1,2]) || !(r.len() == 2 || (matches!(r.len(),6|14|26)
             && r[2..6] == stage.to_le_bytes() && r[6..].iter().all(|&b| b == 0))) {
-            return Err(format!("cannot exclude component {stage} (reply length {}, status {:?})",r.len(),r.get(1)));
+            return s.fail("inconsistent-stages", format!("cannot exclude component {stage} (reply length {}, status {:?})", r.len(), r.get(1)), r.get(1).copied());
         }
     }
     Ok(())
@@ -76,7 +92,7 @@ fn target_layout(stages: &[PlanStage<'_>]) -> bool {
         (2, 0x1000_5000, 0x22000, TARGET),
         (4, 0x1002_7000, 0x7e000, TARGET_4),
         (3, 0x1002_7000, 0x7e000, TARGET),
-    ])
+    ]) && stages[0].data[0x21000..].iter().all(|&byte| byte == 0xff)
 }
 
 /// Probe and dry-run checks are not write authorization. A new run may never
@@ -97,27 +113,30 @@ pub(super) fn approve(id: Option<(u16, u16)>, plan: &Plan<'_>, versions: &[Versi
     preflight(SERIES, plan, versions)
 }
 
-/// USB switched to 5.23 on the return from COMMIT(3) while stage 2
-/// still reported 5.9.2709. Require both commits in this run and the
-/// exact fresh tuple. A restart-only BEGIN(2) must preserve that reading.
-pub(super) fn check_descriptor(bcd: u16, versions: &[Version], update: &super::Update) -> Result<(), String> {
-    if update.main_only {
-        if bcd == 0x0517 && versions == if update.flashed[0] { FINISH } else { MAIN_PENDING } { return Ok(()); }
-        return Err("USB firmware or components changed during deferred stage 2".into());
+/// Only a fresh, verified return from COMMIT(3) can unlock BEGIN(2).
+/// Earlier 5.9 sessions may not report the partition map at all. Never
+/// decide whether to require it from the *reported* USB version or size.
+pub(super) fn main_layout(update: &super::Update) -> Option<bool> {
+    match &update.snapshot {
+        super::Snapshot::Checked(v) if v == &MAIN_PENDING => Some(false),
+        super::Snapshot::Checked(v) if v == &FINISH => Some(true),
+        _ => None,
     }
-    if update.flashed == [false, true, true] && versions == MAIN_PENDING {
-        match (update.just_committed, update.last_bcd) {
-            (Some(2), Some(0x0509)) => {} // manifest index 2 is stage 3
-            (None, Some(previous)) if bcd == previous => {}
-            _ => return Err("USB firmware changed outside the shared stage 4/3 transition".into()),
-        }
-        if super::check_descriptor(bcd, TARGET).is_ok() { return Ok(()); }
-    }
-    super::check_descriptor(bcd, versions[0])
 }
 
-/// Called only after a validated snapshot and a status 4 on begin(2).
-/// A busy 4, busy 3, or busy 2 with no remaining work is a hard stop.
-pub(super) fn after_busy_main(v: &[Version]) -> Option<usize> {
-    (v == START || v == RESTARTED_FOUR).then_some(1)
+/// The snapshot check has already rejected any unapproved version changes.
+/// Keep the descriptor stable across restart-only BEGINs, including BEGIN(2).
+/// Indices here and in flashed are in manifest order (2, 4, 3).
+pub(super) fn next_stage(bcd: u16, versions: &[Version], update: &super::Update) -> Result<Option<usize>, String> {
+    let (expected_bcd, next) = match update.flashed.as_slice() {
+        [false, false, false] if versions == START || versions == RESTARTED_FOUR => (0x0509, Some(1)),
+        [false, true, false] if matches!(versions, [OLD_MAIN, TARGET_4, OLD_MAIN | super::INCOMPLETE]) => (0x0509, Some(2)),
+        [false, true, true] if versions == MAIN_PENDING => (0x0517, Some(0)),
+        [true, true, true] | [false, false, false] if versions == FINISH => (0x0517, None),
+        _ => return Err("unexpected Series component transition".into()),
+    };
+    if bcd != expected_bcd || (update.last_bcd.is_some_and(|old| old != bcd) && update.just_committed != Some(2)) {
+        return Err("USB firmware does not match the verified Series component transition".into());
+    }
+    Ok(next)
 }

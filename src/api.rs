@@ -6,8 +6,7 @@
 //!   xpadzap flash <path.bin> --expect A.B.C [--allow-unverified] [--experimental-series-1914] [--dry-run]
 //!                                  -> JSON lines (TEST BUILD ONLY, cargo feature "flash"): {"event":...} ... then {"ok":true} or {"error":"..."}
 mod journal;
-#[cfg(all(target_os = "linux", feature = "legacy-1914"))]
-pub(crate) mod legacy;
+pub(crate) mod progress;
 pub(crate) mod recovery;
 
 use crate::{catalogue, image, known, link, proto, usb};
@@ -126,8 +125,8 @@ pub fn refresh() -> i32 {
 }
 
 pub fn capabilities() -> Value {
-    // Protocol 1 requires bound USB selection and the shared update journal, unlike earlier 0.1.0 engines.
-    json!({"version": VERSION, "protocol": 1, "flash_enabled": cfg!(feature = "flash")})
+    // Protocol 2 adds bound Series 1914 confirmation and strict post-write verification.
+    json!({"version": VERSION, "protocol": 2, "flash_enabled": cfg!(feature = "flash")})
 }
 
 pub fn status() -> Value {
@@ -223,8 +222,8 @@ fn inspect_manual(name: &str, data: &[u8], devs: &[usb::Found], cat: Option<&cat
         Ok((img, _)) => {
             notes.push("Approved file, checksum and layout. This is not a device preflight.".into());
             for s in &img.stages {
-                // GUI consent compares the One S writable plan, not the boot component.
-                if img.pid == 0x02ea && s.critical() { continue; }
+                // GUI consent compares the writable manifest, not the boot component.
+                if matches!(img.pid, 0x02ea | 0x0b12) && s.critical() { continue; }
                 stages.push(json!({ "stage": s.stage, "bytes": s.length, "addr": format!("0x{:08x}", s.flash_addr), "version": format!("{}.{}.{}", s.major, s.minor, s.build) }));
             }
             let target = format!("{:04x}:{:04x}", img.vid, img.pid);
@@ -369,14 +368,8 @@ impl Readback {
     }
 
     fn checked(self, d: &usb::Found, stages: &[proto::PlanStage]) -> Result<(Vec<PartVersion>, usb::Found), String> {
-        self.checked_with(d, stages, check_descriptor)
-    }
-
-    fn checked_with(self, d: &usb::Found, stages: &[proto::PlanStage],
-        check: impl FnOnce(&usb::Found, &[PartVersion]) -> Result<(),String>,
-    ) -> Result<(Vec<PartVersion>, usb::Found), String> {
         let read = self.confirm_reset()?;
-        let parts = read.parts(d, stages).and_then(|parts| { check(d, &parts)?; Ok(parts) }).map_err(|e| match &read.returned {
+        let parts = read.parts(d, stages).and_then(|parts| { check_descriptor(d, &parts)?; Ok(parts) }).map_err(|e| match &read.returned {
             Ok(_) => format!("the read-only check failed ({e}); gamepad input returned"),
             Err(r) => format!("the read-only check failed ({e}); restoration failed: {r}"),
         })?;
@@ -400,6 +393,40 @@ fn verification_open_error(seen: &str, expected: &str, error: String) -> (Option
         None => error,
     };
     (None, detail)
+}
+
+// COMMIT is logged only after acknowledgment and carries no stage number.
+// Bind it to the last BEGIN on this handle, never across a reset or session.
+fn check_series_commits(logs: &[Vec<proto::Op>]) -> Result<(), String> {
+    let mut commits = Vec::new();
+    for session in logs {
+        let mut begun = None;
+        for op in session {
+            match op {
+                proto::Op::Begin { stage, .. } => begun = Some(*stage),
+                proto::Op::Commit => commits.push(begun.take()),
+                proto::Op::Reset(_) => begun = None,
+                _ => {}
+            }
+        }
+    }
+    if commits != [Some(4), Some(3), Some(2)] {
+        return Err("Series 1914 requires exactly three acknowledged commits in order 4, 3, 2".into());
+    }
+    Ok(())
+}
+
+fn final_readback<L: proto::Link>(original: &usb::Found, after: &usb::Found, stages: &[proto::PlanStage],
+    open: impl FnOnce(&usb::Found, bool) -> Result<L, String>,
+    wait: impl FnOnce(&usb::Found, std::time::Duration, bool, bool) -> Result<usb::Found, String>,
+) -> Result<Readback, String> {
+    check_write_return(original, after)?;
+    let main_finished = (original.pid == 0x0b12).then_some(true);
+    read_current_layout(after, stages, open, |d, timeout, input, disconnected| {
+        let returned = wait(d, timeout, input, disconnected)?;
+        check_write_return(original, &returned)?;
+        Ok(returned)
+    }, main_finished)
 }
 
 fn verify_readback(d: &usb::Found, stages: &[proto::PlanStage], expected: &str, read: Readback) -> Result<(), (Option<u32>, String)> {
@@ -452,13 +479,23 @@ mod selection;
 /// Read-only: the exact firmware version of the one connected controller, read from the controller itself (the USB descriptor
 /// only carries major.minor). Output: one JSON line {"ok":true,"version":"A.B.C","parts":[...],"unfinished":bool} or {"ok":false,"error":...}.
 pub fn version(selection: Option<DeviceSelection>, for_confirmation: bool) -> i32 {
-    let result = match usb::list_for_session() {
+    let mut result = match usb::list_for_session() {
         Ok(devs) => version_result(&devs, selection, for_confirmation, read_current),
         Err(e) => json!({"ok":false, "error":format!("cannot access USB: {e}"), "restored":false}),
     };
+    // Do not offer an install dialog if the protection directories aren't ready.
+    // The writer independently rechecks before preflight and before BEGIN.
+    check_confirmation_storage(&mut result, || journal::require_storage(&data_dir(), system_state()));
     let code = i32::from(result["ok"] != true);
     line(result);
     code
+}
+
+fn check_confirmation_storage(result: &mut Value, check: impl FnOnce() -> std::io::Result<()>) {
+    if result.get("identity").is_some() && check().is_err() {
+        result.as_object_mut().unwrap().remove("identity");
+        result["protection_unavailable"] = json!(true);
+    }
 }
 
 fn version_result(devs: &[usb::Found], selection: Option<DeviceSelection>, for_confirmation: bool,
@@ -469,8 +506,8 @@ fn version_result(devs: &[usb::Found], selection: Option<DeviceSelection>, for_c
     if selection.is_some_and(|selected| !selected.matches(d)) {
         return fail("The selected USB controller changed before the firmware check. No check started.".into());
     }
-    if for_confirmation && (selection.is_none() || d.pid != 0x02ea) {
-        return fail("Confirmation requires a selected Xbox One S controller.".into());
+    if for_confirmation && (selection.is_none() || !matches!(d.pid, 0x02ea | 0x0b12)) {
+        return fail("Confirmation requires a selected Xbox One S or Series 1914 controller.".into());
     }
     if !d.readable { return fail("XPadZap is not allowed to open the controller (udev rule)".into()); }
     let model = match known::model_for_pid(d.pid) { Some(m) if m.level != known::Level::Unsupported => m, _ => return fail("this type of controller is not supported".into()) };
@@ -478,8 +515,12 @@ fn version_result(devs: &[usb::Found], selection: Option<DeviceSelection>, for_c
     let plan: Vec<proto::PlanStage> = known::version_stages(model).iter().map(|s| proto::PlanStage { stage: *s, addr: 0, len: 0, ver: (bm, bn, 0), data: &[] }).collect();
     let read = match read(d, &plan) { Ok(r) => r, Err(e) => return fail(e) };
     let restored = read.restored();
+    let wire_check = if for_confirmation && d.pid == 0x0b12 && d.bcd == 0x0509 {
+        proto::series::check_confirmation(&read.probe)
+    } else { Ok(()) };
     match read.checked(d, &plan) {
         Ok((v, returned)) => {
+            if let Err(e) = wire_check { return json!({"ok":false, "error":e, "restored":restored}); }
             let main = v[0].1; // version_stages always asks for stage 2 first
             let unfinished = !known::components_complete(model, main, &v);
             let mut result = json!({"ok": true, "version": v3(main), "unfinished": unfinished, "code": model.code, "restored": true,
@@ -541,12 +582,16 @@ pub(crate) struct Confirmation {
     proof: String,
 }
 impl Confirmation {
+    fn supports_source(pid: u16, source: (u16, u16, u32)) -> bool {
+        matches!((pid, source), (0x02ea, (3, 1, 1221) | (5, 23, 6)) | (0x0b12, (5, 9, 2709)))
+    }
+
     // Fresh per check, never an identifier for status, logs, argv or the journal.
     // Bind the enumeration *after* the read reset, including the exact source.
     fn proof(d: &usb::Found, source: (u16, u16, u32), nonce: &str) -> Option<String> {
         use sha2::{Digest, Sha256};
         let serial = write_serial(d).ok()?;
-        if (d.vid, d.pid) != (0x045e, 0x02ea) || (d.bcd >> 8, d.bcd & 0xff) != (source.0, source.1) {
+        if d.vid != 0x045e || !Self::supports_source(d.pid, source) || proto::check_descriptor(d.bcd, source).is_err() {
             return None;
         }
         let mut hash = Sha256::new();
@@ -564,12 +609,14 @@ impl Confirmation {
 
     fn issue(original: &usb::Found, returned: &usb::Found, source: (u16, u16, u32)) -> Option<String> {
         check_write_return(original, returned).ok()?;
+        if original.bcd != returned.bcd || !Self::supports_source(returned.pid, source) { return None; }
         let mut nonce = [0u8; 16];
         std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut nonce).ok()?;
         Self::proof(returned, source, &image::hex(&nonce))
     }
 
     pub(crate) fn from_input(bus: u8, address: u8, pid: u16, source: (u16, u16, u32), input: impl Read) -> Result<Self, &'static str> {
+        if !Self::supports_source(pid, source) { return Err("unsupported confirmation source"); }
         let mut proof = String::new();
         // 16 nonce bytes + 32 digest bytes, lowercase hex, then EOF. Never echo input on error.
         if input.take(97).read_to_string(&mut proof).is_err() || proof.len() != 96
@@ -594,12 +641,12 @@ struct WriteConnections<'a> {
 impl proto::UpdateConnections<link::UsbLink> for WriteConnections<'_> {
     fn open(&mut self, n: usize, defer_stop: bool) -> Result<link::UsbLink, String> {
         if n > 0 {
-            line(json!({"event":"waiting","text":"Waiting for the controller to restart"}));
+            line(progress::waiting());
             let gone = std::mem::take(self.disconnected);
             *self.prev = link::wait_restart(self.prev, std::time::Duration::from_secs(90), false, gone)?;
             check_write_return(self.original, self.prev)?;
         }
-        line(json!({"event":"session","n":n + 1}));
+        line(progress::session(n));
         link::open_session(self.prev, defer_stop)
     }
 
@@ -613,17 +660,15 @@ impl proto::UpdateConnections<link::UsbLink> for WriteConnections<'_> {
 /// Writes a firmware file to the one connected controller. Only works in the test build (feature "flash").
 /// `expect` = the version the person chose ("A.B.C"); the file must contain exactly that.
 /// A dry run stops after the read-only check and restoration, without starting the update.
-pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmation: Option<Confirmation>, dry_run: bool, experimental_series_1914: bool) -> i32 {
+pub fn flash(path: &str, data: Vec<u8>, expect: &str, allow_unverified: bool, confirmation: Option<Confirmation>, dry_run: bool, experimental_series_1914: bool) -> i32 {
     let allow_downgrade = false;
     if !cfg!(feature = "flash") { line(json!({"error":"this build cannot write firmware"})); return 2; }
     let fail = preflight_failure;
     if journal_read().is_some() {
         return fail("An earlier update is unresolved. Preserve its journal and obtain a recovery assessment before another attempt.".into());
     }
-    let want = match expect.and_then(parse_version3) { Some(v) => v, None => return fail("flash needs --expect A.B.C: the firmware version you chose, so a wrong file can never be written".into()) };
+    let want = match parse_version3(expect) { Some(v) => v, None => return fail("flash needs --expect A.B.C: the firmware version you chose, so a wrong file can never be written".into()) };
     let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-    let data = match std::fs::read(path) { Ok(d) => d, Err(e) => return fail(format!("could not read the file: {e}")) };
-    if data.len() > 16 * 1024 * 1024 { return fail("that file is too large to be controller firmware".into()); }
     // Every check below happens before anything is sent to the controller.
     let cat = load_cache().map(|c| c.1);
     let (img, stages) = match eligible_plan(&name, &data, cat.as_ref()) {
@@ -641,10 +686,10 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
     }
     if let Err(e) = check_series_options(d, want, allow_unverified, allow_downgrade, dry_run, experimental_series_1914) { return fail(e); }
     let model = match known::model_for_pid(d.pid) { Some(m) => m, None => return fail("this controller type is not known to XPadZap".into()) };
-    let unverified = match model.level {
-        known::Level::Verified => false,
-        known::Level::Unverified | known::Level::Limited if allow_unverified => true,
-        known::Level::Unverified | known::Level::Limited => return fail("this controller model has not been written to by XPadZap before; it needs --allow-unverified".into()),
+    match model.level {
+        known::Level::Verified => (),
+        known::Level::Unverified | known::Level::Limited if allow_unverified => (),
+        known::Level::Unverified | known::Level::Limited => return fail("this controller model has limited or no hardware validation; it needs --allow-unverified".into()),
         known::Level::Unsupported => return fail("only controller models that XPadZap understands can be updated".into()),
     };
     if img.vid != d.vid || img.pid != d.pid { return fail("this firmware file is for a different controller".into()); }
@@ -657,7 +702,7 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
     let target = (img.major, img.minor, img.build);
     if !dry_run {
         if let Err(e) = journal::require_storage(&data_dir(), system_state()) {
-            return fail(format!("Persistent update protection unavailable: {e}. Writes are disabled; do not run as root."));
+            return fail(format!("Persistent update protection unavailable: {e}. Check /var/lib/xpadzap and your data directory (README: Write protection). Never delete an existing record or run the updater as root."));
         }
     }
     // Approve a complete snapshot and the precise enumeration returned by its reset.
@@ -692,9 +737,7 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
     if known::downgrade_refused(model, dirn, allow_downgrade, target, newest) {
         return fail("going back to older firmware is not supported for this controller model; nothing was written".into());
     }
-    line(json!({"event":"plan","model":model.name,"code":model.code,"file":name,"sha256":image::hex(&image::sha256(&data)),"from":from,"to":to,"direction":dirn,
-                "unverified":unverified,"dry_run":dry_run,
-                "stages": stages.iter().map(|s| json!({"stage":s.stage,"addr":format!("0x{:08x}",s.addr),"bytes":s.len,"version":format!("{}.{}.{}",s.ver.0,s.ver.1,s.ver.2)})).collect::<Vec<_>>()}));
+    line(progress::plan(model, &name, &data, &stages, &from, &to, dirn, dry_run));
     if dry_run {
         line(json!({"ok": true, "dry_run": true, "from": from, "to": to, "direction": dirn, "restored": true}));
         return 0;
@@ -711,19 +754,7 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
 
     let mut disconnected = false;
     let open = WriteConnections { original: d, prev: &mut prev, disconnected: &mut disconnected };
-    let order: Vec<u32> = stages.iter().map(|s| s.stage).collect();
-    let mut on = |e: proto::Event| match e {
-        proto::Event::Info(t) => line(json!({"event":"info","text":t})),
-        proto::Event::Matched(stage) => {
-            if let Some(i) = order.iter().position(|s| *s == stage) {
-                line(json!({"event":"matched","stage":stage,"stage_no":i + 1,"stage_count":count}));
-            }
-        }
-        proto::Event::Block { stage, done, total } => {
-            let no = order.iter().position(|s| *s == stage).map(|i| i + 1).unwrap_or(1);
-            line(json!({"event":"block","stage":stage,"stage_no":no,"stage_count":count,"done":done,"total":total}));
-        }
-    };
+    let mut on = |e| line(progress::event(&stages, e));
     let update = if pid == 0x0b12 {
         proto::run_update_approved(open, &stages, Some((vid, pid)), &versions, &mut on)
     } else {
@@ -733,25 +764,25 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
         Ok(logs) => {
             // Query the exact components again *after* the update's last reset,
             // then require another fresh enumeration with working input after that read.
-            let data_blocks = logs.iter().flatten().filter(|op| matches!(op, proto::Op::Data { .. })).count();
-            let commits_acknowledged = logs.iter().flatten().filter(|op| matches!(op, proto::Op::Commit)).count();
+            let totals = progress::Totals::from_logs(&logs);
+            let commits_acknowledged = totals.commits_acknowledged;
             let expected = format!("{}.{}", img.major, img.minor);
             let mut seen = "unknown".to_string();
             let mut restored = false;
             let mut parts = Vec::new();
-            let verified = link::wait_restart(&prev, std::time::Duration::from_secs(40), false, disconnected)
+            let commits = if pid == 0x0b12 { check_series_commits(&logs) } else { Ok(()) };
+            let verified = commits.and_then(|()| link::wait_restart(&prev, std::time::Duration::from_secs(40), false, disconnected))
                 .map_err(|e| (None, e)).and_then(|after| {
                     seen = usb::bcd_version(after.bcd);
-                    let read = read_current_with(&after, &stages, link::open_session, link::wait_restart)
+                    let read = final_readback(d, &after, &stages, link::open_session, link::wait_restart)
                         .map_err(|e| verification_open_error(&seen, &expected, e))?;
                     restored = read.restored();
                     parts = read.probe.stages.iter().map(|s| json!({"stage":s.stage,"version":s.ver.map(v3)})).collect();
                     verify_readback(&after, &stages, &expected, read)
                 });
-            line(json!({"event":"verify","stages":count,"usb_version":seen,"expected":expected,"parts":parts,
-                        "ok":verified.is_ok(),"restored":restored,"commits_acknowledged":commits_acknowledged}));
+            line(totals.verify(count, &seen, &expected, parts, verified.is_ok(), restored));
             if let Err((stage, msg)) = verified {
-                let state = if commits_acknowledged > 0 { proto::State::StageCommitted } else if data_blocks > 0 { proto::State::StagePartial }
+                let state = if commits_acknowledged > 0 { proto::State::StageCommitted } else if totals.data_blocks > 0 { proto::State::StagePartial }
                             else if logs.iter().flatten().any(|op| matches!(op, proto::Op::Begin { .. })) { proto::State::StageBegun }
                             else { proto::State::Untouched };
                 let f = proto::Fault { code: "verify-failed", detail: msg.clone(), stage, block_addr: None, status: None, state };
@@ -763,19 +794,16 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
                 }
                 line(json!({"event":"fault","fault":f.json()}));
                 j["state"] = json!("unverified"); j["error"] = json!(msg); j["fault"] = f.json();
-                if let Err(e) = journal::record_failure(&data_dir(), &j) {
-                    line(json!({"event":"info", "text":format!("Could not save verification details: {e}. Do not retry.")}));
-                }
-                line(json!({"error":msg,"verified":false,"restored":restored,"fault":f.json(),"commits_acknowledged":commits_acknowledged}));
+                let saved = save_failure(&j);
+                line(json!({"error":msg,"verified":false,"restored":restored,"fault":f.json(),
+                    "commits_acknowledged":commits_acknowledged,"record_saved":saved}));
                 return 1;
             }
             if let Err(e) = journal::finish_update(&data_dir(), system_state()) {
                 line(json!({"error":format!("Verification passed, but the update record could not be cleared: {e}. Do not retry."),"verified":true,"restored":true}));
                 return 1;
             }
-            let unchanged = data_blocks == 0 && commits_acknowledged == 0;
-            line(json!({"ok":true,"sessions":logs.len(),"verified":true,"restored":true,"unchanged":unchanged,
-                        "version":to,"data_blocks":data_blocks,"commits_acknowledged":commits_acknowledged}));
+            line(totals.success(&to));
             0
         }
         Err(e) => {
@@ -788,14 +816,20 @@ pub fn flash(path: &str, expect: Option<&str>, allow_unverified: bool, confirmat
                 j["trace"] = json!(p.clone());
                 line(json!({"event":"trace","path":p}));
             }
-            if let Err(err) = journal::record_failure(&data_dir(), &j) {
-                line(json!({"event":"info", "text":format!("Could not save failure details: {err}. Do not retry.")}));
-            }
-            // "error" stays the one line the app shows; "fault" carries the code, the controller's state and what to do next
-            line(json!({"error": e, "fault": fault.as_ref().map(|f| f.json()), "advice": fault.as_ref().map(|f| f.advice())}));
+            let saved = save_failure(&j);
+            line(json!({"error":e, "fault":fault.as_ref().map(|f| f.json()), "record_saved":saved,
+                "advice":fault.as_ref().map(|f| f.advice())}));
             1
         }
     }
+}
+
+fn save_failure(record: &Value) -> bool {
+    if let Err(e) = journal::record_failure(&data_dir(), record) {
+        line(json!({"event":"info", "text":format!("Could not save failure details: {e}. Do not retry.")}));
+        return false;
+    }
+    true
 }
 
 /// The top of a trace file: everything a bug report needs besides the packets (what was being written, to which model, and why it stopped).
@@ -812,12 +846,12 @@ fn report_header(name: &str, data: &[u8], model: &known::Model, (vid, pid, bcd):
 
 /// Saves every packet of the failed update to a text file next to the journal, so what happened can be compared with the
 /// official app's traffic. Returns the file's path, or None if it could not be written.
-fn trace_prefix(header: &str, error: &str) -> String {
-    format!("# XPadZap {VERSION} packet trace\n{header}# error: {error}\n# '>' host to controller, '<' controller to host, '#' note; time in seconds since the update started\n")
+fn trace_prefix(version: &str, header: &str, error: &str) -> String {
+    format!("# XPadZap {version} packet trace\n{header}# error: {error}\n# '>' host to controller, '<' controller to host, '#' note; time in seconds since the update started\n")
 }
 
 fn write_trace(header: &str, error: &str) -> Option<String> {
-    let mut text = trace_prefix(header, error);
+    let mut text = trace_prefix(VERSION, header, error);
     text.push_str(&proto::trace_text());
     save_diagnostic("xpadzap-trace", &text)
 }
@@ -920,9 +954,11 @@ mod tests {
     fn status_and_capabilities_report_the_same_engine_protocol() {
         let status = status_response(json!({"source": "built-in"}), vec![], String::new(), None);
         assert_eq!(status.get("interrupted"), Some(&Value::Null));
+        assert_eq!(capabilities().as_object().unwrap().len(), 3);
+        assert_eq!(status.as_object().unwrap().len(), 8);
         for response in [capabilities(), status] {
             assert_eq!(response["version"], env!("CARGO_PKG_VERSION"));
-            assert_eq!(response["protocol"].as_u64(), Some(1));
+            assert_eq!(response["protocol"].as_u64(), Some(2));
             assert_eq!(response["flash_enabled"], cfg!(feature = "flash"));
         }
     }

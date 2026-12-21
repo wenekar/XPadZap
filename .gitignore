@@ -1,2 +1,8 @@
 /target
+/app/build/
+/app/dist/
+/app/xpadzap-core
+__pycache__/
+xpadzap-trace-*.txt
+update-journal.json
 *.bin

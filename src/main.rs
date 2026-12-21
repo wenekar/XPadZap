@@ -12,7 +12,7 @@ mod usb;
 use serde_json::json;
 use std::io::Read;
 
-const HELP: &str = "xpadzap 0.1.0 (Alpha) - Xbox accessory firmware tool
+const HELP: &str = concat!("xpadzap ", env!("CARGO_PKG_VERSION"), " (Series fork, experimental) - Xbox accessory firmware tool
   Normal builds cannot write firmware. Exact checks, probe and flash --dry-run
   can detach the driver and restart the controller. Input may not return.
 
@@ -23,8 +23,9 @@ USAGE
   xpadzap download <file>               download + verify one firmware file (used by the app)
   xpadzap manual <file.bin>             JSON: is this file usable for the connected controller (used by the app)
   xpadzap pad [pid | --device ID]       controller tester stream (used by the app)
-  xpadzap version [--device ID]         read exact component versions and restart the controller
+  xpadzap version [--device ID [--for-confirmation]]   read exact versions and restart the controller
                                         ID from status: BUS:ADDRESS:045e:PID:MAJOR.MINOR
+                                        --for-confirmation is for One S and Series 1914 GUI consent only
   xpadzap probe [file.bin]              compare firmware versions and restart; writes no firmware
   xpadzap list                          show connected Microsoft USB devices and their firmware version
   xpadzap inspect <file.bin>            check a firmware file: hash vs. its name, stages, flash addresses
@@ -36,8 +37,10 @@ USAGE
                                      test build only; --dry-run checks without writing firmware
                                      all writes require a stable USB port and readable serial
                                      Series 1914 writes require --experimental-series-1914, --allow-unverified
-                                     and --expect 5.23.6. Untested on healthy 5.9; recovery may require Windows.
-";
+                                     and --expect 5.23.6. Healthy 5.9.2709 only. Single-pass upgrade untested;
+                                     recovery may require Windows.
+                                     GUI: --confirmed-device BUS:ADDRESS:PID:A.B.C:stdin-v1 (proof via stdin)
+");
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -68,11 +71,6 @@ fn main() {
         ["list"] => cmd_list(),
         ["inspect", file] if positional(file) => cmd_inspect(file),
         ["recovery-check", file] if positional(file) => api::recovery::check(file),
-        #[cfg(all(target_os = "linux", feature = "legacy-1914"))]
-        ["legacy-1914", file, "--device", id, action @ ..] if positional(file) => {
-            let Some(selected) = api::DeviceSelection::parse(id) else { std::process::exit(reject("invalid USB selection")); };
-            locked_operation(|| api::legacy::run(file, selected, action))
-        },
         ["catalogue", file] if positional(file) => cmd_catalogue(file),
         ["fetch", file, out] if positional(file) && positional(out) => cmd_fetch(file, out),
         ["flash", args @ ..] => match parse_flash(args) {
@@ -134,7 +132,7 @@ fn parse_version_args(args: &[&str]) -> Result<(Option<api::DeviceSelection>, bo
         _ => return Err("invalid version arguments"),
     };
     let selected = api::DeviceSelection::parse(id).ok_or("invalid USB device selection")?;
-    if for_confirmation && selected.pid != 0x02ea { return Err("only One S supports confirmation"); }
+    if for_confirmation && !matches!(selected.pid, 0x02ea | 0x0b12) { return Err("only One S and Series 1914 support confirmation"); }
     Ok((Some(selected), for_confirmation))
 }
 
@@ -169,12 +167,15 @@ fn parse_flash_with_input<'a>(args: &[&'a str], input: impl Read) -> Result<Flas
                 expect = Some(value);
             }
             "--confirmed-device" if confirmation.is_none() => {
-                let fields: Vec<_> = args.next().unwrap_or("").split(':').collect();
+                let device = args.next().ok_or("missing confirmed device")?;
+                let fields: Vec<_> = device.split(':').collect();
                 let [bus, address, pid, source, "stdin-v1"] = fields.as_slice() else { return Err("invalid confirmed device".into()); };
                 let bus = bus.parse::<u8>().ok().filter(|&n| n != 0).ok_or("invalid bus")?;
                 let address = address.parse::<u8>().ok().filter(|n| (1..=127).contains(n)).ok_or("invalid address")?;
                 let pid = u16::from_str_radix(pid, 16).map_err(|_| "invalid product ID")?;
-                if !valid_version(source) { return Err("invalid source firmware".into()); }
+                if !valid_version(source) || device != format!("{bus}:{address}:{pid:04x}:{source}:stdin-v1") {
+                    return Err("invalid confirmed device".into());
+                }
                 confirmation = Some((bus, address, pid, api::parse_version3(source).ok_or("invalid source firmware")?));
             }
             "--allow-unverified" if !allow_unverified => allow_unverified = true,
@@ -188,9 +189,12 @@ fn parse_flash_with_input<'a>(args: &[&'a str], input: impl Read) -> Result<Flas
     let expect = expect.ok_or("flash needs --expect A.B.C")?;
     let confirmation = match confirmation {
         Some((bus, address, pid, source)) => {
-            if pid != 0x02ea || allow_unverified || dry_run || experimental_series_1914 {
-                return Err("device confirmation is only available for One S installation".into());
-            }
+            let allowed = match pid {
+                0x02ea => !allow_unverified && !experimental_series_1914 && matches!(expect, "3.1.1221" | "5.23.6"),
+                0x0b12 => allow_unverified && experimental_series_1914 && expect == "5.23.6",
+                _ => false,
+            };
+            if dry_run || !allowed { return Err("installation options do not match the confirmed device".into()); }
             Some(api::Confirmation::from_input(bus, address, pid, source, input)?)
         }
         None => None,
@@ -204,6 +208,9 @@ fn parse_flash_with_input<'a>(args: &[&'a str], input: impl Read) -> Result<Flas
 fn check_flash_options(options: &FlashOptions, img: &image::Image) -> Result<(), &'static str> {
     if options.expect != format!("{}.{}.{}", img.major, img.minor, img.build) {
         return Err("the firmware version does not match --expect");
+    }
+    if options.confirmation.as_ref().is_some_and(|c| (img.vid, img.pid) != (0x045e, c.pid)) {
+        return Err("the firmware does not match the confirmed controller model");
     }
     let series = (img.vid, img.pid) == (0x045e, 0x0b12);
     if options.experimental_series_1914 && !series {
@@ -229,8 +236,8 @@ fn cmd_flash(options: FlashOptions) -> i32 {
         Err(e) => return api::preflight_failure(format!("invalid firmware file: {e}")),
     };
     if let Err(e) = check_flash_options(&options, &img) { return api::preflight_failure(e.into()); }
-    drop(data);
-    api::flash(options.path, Some(options.expect), options.allow_unverified, options.confirmation, options.dry_run, options.experimental_series_1914)
+    // Pass the exact bounded read onward. Never re-open a firmware path after validation.
+    api::flash(options.path, data, options.expect, options.allow_unverified, options.confirmation, options.dry_run, options.experimental_series_1914)
 }
 
 fn cmd_list() -> i32 {
@@ -260,7 +267,7 @@ fn cmd_inspect(path: &str) -> i32 {
         Ok(img) => {
             println!("device   {:04x}:{:04x}  version {}.{}.{}  size {} bytes", img.vid, img.pid, img.major, img.minor, img.build, data.len());
             for s in &img.stages {
-                println!("stage {}  file 0x{:06x}  {:>7} bytes  flash 0x{:08x}  {}.{}.{}{}{}", s.stage, s.file_offset, s.length, s.flash_addr, s.major, s.minor, s.build,
+                println!("stage {}  file 0x{:06x}  {:>7} bytes  used {}  flash 0x{:08x}  {}.{}.{}{}{}", s.stage, s.file_offset, s.length, s.used, s.flash_addr, s.major, s.minor, s.build,
                     if s.critical() { "  critical (never written)" } else { "" },
                     if image::is_4k_aligned(s) { "" } else { "  (not 4 KB aligned: other flash layout, flashing needs separate research)" });
             }
@@ -342,9 +349,12 @@ mod tests {
         assert!(matches!(parse_version_args(&[]), Ok((None, false))));
         assert!(matches!(parse_version_args(&["--device", DEVICE]), Ok((Some(_), false))));
         assert!(matches!(parse_version_args(&["--device", DEVICE, FLAG]), Ok((Some(_), true))));
+        for id in ["1:7:045e:0b12:5.9", "1:7:045e:0b12:5.23"] {
+            assert!(matches!(parse_version_args(&["--device", id, FLAG]), Ok((Some(_), true))));
+        }
         for invalid in [
             &[FLAG][..], &["--device"], &["--device", FLAG], &["--device", "", FLAG],
-            &["--device", "1:7:045e:0b12:5.23", FLAG], &["--device", DEVICE, FLAG, FLAG],
+            &["--device", "1:7:045e:0b00:5.23", FLAG], &["--device", DEVICE, FLAG, FLAG],
             &["--device", DEVICE, "--device", DEVICE], &["--device", DEVICE, "--unknown"],
         ] {
             assert!(parse_version_args(invalid).is_err());
@@ -400,6 +410,40 @@ mod tests {
             }
         }
         assert!(parse_flash_with_input(&args, BrokenPipe).is_err());
+    }
+
+    #[test]
+    fn parse_flash_requires_the_exact_series_confirmation_source_target_and_opt_ins() {
+        const ID: &str = "1:2:0b12:5.9.2709:stdin-v1";
+        let args = ["fw", "--expect", "5.23.6", "--confirmed-device", ID, ALLOW, EXPERIMENT];
+        let proof = &[b'a'; 96][..];
+        let options = parse_flash_with_input(&args, proof).unwrap();
+        let c = options.confirmation.as_ref().unwrap();
+        assert_eq!((c.bus, c.address, c.pid, c.source), (1, 2, 0x0b12, (5, 9, 2709)));
+        assert!(options.experimental_series_1914 && options.allow_unverified && !options.dry_run);
+        let mut image = image::Image { vid: 0x045e, pid: 0x0b12, major: 5, minor: 23, build: 6, stages: vec![] };
+        assert!(check_flash_options(&options, &image).is_ok());
+        image.pid = 0x02ea;
+        assert!(check_flash_options(&options, &image).is_err());
+        for invalid in ["1:2:0b12:5.23.6:stdin-v1", "1:2:0b12:5.9.2710:stdin-v1", "1:2:02ea:3.1.1221:stdin-v1",
+            "1:2:0b00:5.9.2709:stdin-v1", "1:2:0B12:5.9.2709:stdin-v1", "1:2:b12:5.9.2709:stdin-v1",
+            "1:02:0b12:5.9.2709:stdin-v1", "+1:2:0b12:5.9.2709:stdin-v1", "1:2:0b12:5.9.2709:stdin-v2"] {
+            let mut bad = args;
+            bad[4] = invalid;
+            assert!(parse_flash_with_input(&bad, proof).is_err(), "{invalid}");
+        }
+        for flags in [&[][..], &[ALLOW], &[EXPERIMENT], &[ALLOW, EXPERIMENT, "--dry-run"],
+                      &[ALLOW, EXPERIMENT, "--confirmed-device", ID]] {
+            assert!(parse_flash_with_input(&[&args[..5], flags].concat(), proof).is_err());
+        }
+        for target in ["5.23.7", "3.1.1221", "5.9.2709"] {
+            let mut bad = args;
+            bad[2] = target;
+            assert!(parse_flash_with_input(&bad, proof).is_err());
+        }
+        for invalid in [&b""[..], &proof[..95], &[b'a'; 97], &[b'A'; 96]] {
+            assert!(parse_flash_with_input(&args, invalid).is_err());
+        }
     }
 
     #[test]

@@ -76,18 +76,17 @@ fn series_interleaved_status_occupies_one_device_sequence_number() {
 // but heartbeat 48 arrived with no firmware reply 47. Neither an ACK
 // nor a heartbeat can substitute for the missing hash of block 11.
 #[test]
-fn deferred_main_missing_hash_never_sends_block_eleven() {
+fn series_main_missing_hash_never_sends_block_eleven() {
     let _g = guard();
     let mut wire = Wire::new([ack(38,9,0), vec![3,0x20,48,4,0,0,0,0]]);
     let mut s = Session::new(&mut wire);
     s.expected_id = Some(series::SERIES);
-    s.verify_block_gaps = true;
     s.device_seq = Some(46);
     s.seq = 38;
     s.cur_stage = Some(2);
     s.record_risk(State::StagePartial);
     let part = PlanStage { stage:2, addr:0x10005000, len:0x22000, ver:(5,23,6), data:&[0;0x22000] };
-    assert!(matches!(s.block(&part,10,false), Err(e) if e.contains("unexpected GIP status sequence")));
+    assert!(matches!(s.block(&part,10), Err(e) if e.contains("unexpected GIP status sequence")));
     assert_eq!(s.request_ack,None);
     assert_eq!(s.log,[Op::BlockBegin(0x1000f000)]);
     assert_eq!(s.risk.state,State::StagePartial);
@@ -152,6 +151,28 @@ fn no_inferred_skips_or_counter_walk_from_status_traffic() {
         s.wait_reply(3, REPLY_TIMEOUT).unwrap();
         assert!(s.wait_reply(4, REPLY_TIMEOUT).is_err());
         assert_eq!(wire.sent, [ack(20,2,0)]);
+    }
+}
+
+#[test]
+fn sequence_gap_exception_is_not_a_substitute_for_a_current_request_ack_or_valid_status() {
+    let _g = guard();
+    let mut hash = vec![12, 48, 22, 22, 3, 0];
+    hash.resize(26, 0);
+    for (id, packets) in [
+        (ONE_S, vec![ack(2, 9, 0), hash.clone()]),
+        (series::SERIES, vec![hash.clone()]),
+        (series::SERIES, vec![ack(2, 9, 0), vec![3, 0x20, 21, 4, 0, 0, 0], hash.clone()]),
+        (series::SERIES, vec![ack(2, 9, 0), vec![2, 0x20, 21, 0], hash.clone()]),
+        (series::SERIES, vec![ack(2, 9, 0), numbered(21, 0x7f), hash]),
+    ] {
+        let mut wire = Wire::new(packets);
+        let mut s = Session::new(&mut wire);
+        s.expected_id = Some(id);
+        s.device_seq = Some(20);
+        assert!(s.block_hash(0x1000_5000).is_err());
+        assert!(!s.pending_recheck);
+        assert_eq!(wire.sent.len(), 1, "only the initial hash request");
     }
 }
 

@@ -40,7 +40,7 @@ class Engine(QProcess):
 
 one = dict(bus=1, address=5, vid='045e', pid='02ea', firmware='3.1', name='One S',
            code='CRET', level='verified', driver_missing=False, readable=True, offers=[])
-status = dict(version=main.APP_VERSION, protocol=1, devices=[one], interrupted=None, flash_enabled=True)
+status = dict(version=main.APP_VERSION, protocol=2, devices=[one], interrupted=None, flash_enabled=True)
 calls, writes = [], []
 check = ['version', '--device', '1:5:045e:02ea:3.1', '--for-confirmation']
 parts = [dict(stage=2, version='3.1.1221'), dict(stage=4, version='3.1.152'), dict(stage=3, version='3.1.1221')]
@@ -135,8 +135,10 @@ with patch.object(main, 'QProcess', Engine), patch.object(main.XPadZapApp, 'inst
         w.stack.setCurrentWidget(w.dash_page)
         w.start_mode = 'busy'
         w.flash_proc = Engine(w)
+        w.flash_confirmed = True
         w.flash_ok, w.flash_error, w.flash_fault = True, '', None
         w.upd_to = '3.1.1221' if unchanged else '5.23.6'
+        w.flash_evidence = main.FlashEvidence('3.1.1221', w.upd_to, one['name'], main.ONE_S_FILES[w.upd_to])
         w.flash_unchanged = w.upd_to if unchanged else ''
         status['devices'] = devices
         with patch.object(main, 'PadTester') as tester, patch.object(QMessageBox, 'exec'):

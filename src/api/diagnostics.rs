@@ -16,7 +16,7 @@ fn stages() -> Vec<proto::PlanStage<'static>> {
 }
 
 #[derive(Clone, Copy, Default)]
-enum Reply { #[default] Valid, ShortInfo, WrongModel, ShortStage, QueryFailure, WrongBuild, WrongMain, BeginFailure }
+enum Reply { #[default] Valid, ShortInfo, WrongModel, ShortStage, QueryFailure, WrongBuild, WrongMain, BeginFailure, Series { old_size: bool } }
 
 #[derive(Default)]
 struct Fixture {
@@ -113,12 +113,36 @@ impl proto::Link for Wire<'_> {
                 self.fixture.record("info");
                 match self.fixture.reply {
                     Reply::ShortInfo => vec![0, 0],
+                    Reply::Series { .. } => {
+                        let mut info = vec![0, 0, 2, 0, 0x5e, 4, 0x12, 0x0b, 0, 16, 0, 0];
+                        info.resize(60, 0);
+                        info
+                    },
                     Reply::WrongModel => vec![0, 0, 2, 0, 0x5e, 4, 0x12, 0x0b],
                     _ => vec![0, 0, 2, 0, 0x5e, 4, 0xea, 2],
                 }
             }
             (0x0c, 1) => {
                 let mut r = vec![1, 0, p[5], 0, 0, 0, 5, 0, 23, 0, 6, 0, 0, 0];
+                if let Reply::Series { old_size } = self.fixture.reply {
+                    if p[5] == 4 { r[10..14].copy_from_slice(&330u32.to_le_bytes()); }
+                    if p[5] == 2 && old_size {
+                        r[8] = 9;
+                        r[10..14].copy_from_slice(&2709u32.to_le_bytes());
+                    }
+                    let layout: Option<(u32, u32)> = match p[5] {
+                        1 => Some((0x1000_0000, 0x5000)),
+                        2 => Some((0x1000_5000, if old_size { 0x21000 } else { 0x22000 })),
+                        3 | 4 => Some((0x1002_7000, 0x7e000)),
+                        5..=7 => None,
+                        _ => panic!("unexpected partition"),
+                    };
+                    if let Some((start, len)) = layout {
+                        for value in [0x1a25_3a45, start, len] { r.extend(value.to_le_bytes()); }
+                    } else {
+                        r = vec![1, 2, p[5], 0, 0, 0];
+                    }
+                }
                 if matches!(self.fixture.reply, Reply::ShortStage) { r.pop(); }
                 if matches!(self.fixture.reply, Reply::WrongBuild) && p[5] == 4 { r[10] = 7; }
                 if matches!(self.fixture.reply, Reply::WrongMain) && p[5] == 2 { r[8] = 9; }
@@ -309,6 +333,48 @@ fn first_checked_session_never_resets_on_identity_refusal_or_uncertain_begin() {
             assert_eq!(proto::last_fault().unwrap().state, proto::State::StageBegun);
             assert_eq!(*f.events.borrow(), ["claim", "info", "query", "last query", "last query", "query", "before begin", "begin", "release"]);
         }
+    });
+}
+
+#[test]
+fn final_readback_requires_series_target_layout_and_identity_across_both_restarts() {
+    isolated(&["final readback"], |_| {
+        let series = |address| usb::Found { pid: 0x0b12, serial: Some("test".into()), ..controller(address) };
+        let original = usb::Found { bcd: 0x0509, ..series(3) };
+        let after = series(5);
+        let plan: Vec<_> = [(2, 6), (4, 330), (3, 6)].into_iter().map(|(stage, build)| proto::PlanStage {
+            stage, addr: 0, len: 0, ver: (5, 23, build), data: &[],
+        }).collect();
+        let f = Fixture { reply: Reply::Series { old_size: false }, ..Default::default() };
+        let swapped = usb::Found { serial: Some("another".into()), ..series(5) };
+        assert!(final_readback(&original, &swapped, &plan, |_, defer| f.claim(defer), |_, _, _, _| unreachable!()).is_err());
+        assert!(f.events.borrow().is_empty());
+        for (old_size, swapped) in [(false, false), (true, false), (false, true)] {
+            let f = Fixture { reply: Reply::Series { old_size }, ..Default::default() };
+            let read = final_readback(&original, &after, &plan, |_, defer| f.claim(defer), |d, t, input, gone| {
+                assert!(!gone);
+                f.wait(d, t, input)?;
+                Ok(if swapped { usb::Found { ports: vec![3], ..series(7) } } else { series(7) })
+            }).unwrap();
+            assert_eq!(read.restored(), !swapped);
+            assert!(f.events.borrow().ends_with(&["reset", "release", "input"]));
+            let result = verify_readback(&after, &plan, "5.23", read);
+            if old_size {
+                let (stage, error) = result.unwrap_err();
+                assert_eq!(stage, Some(2));
+                assert!(error.contains("stage 2 reported 5.9.2709"));
+                assert!(error.contains("stage 2 did not report the expected address and size"));
+            } else if swapped {
+                assert!(result.unwrap_err().1.contains("physical USB port changed"));
+            } else {
+                result.unwrap();
+            }
+        }
+        // One S does not use the Series partition extension.
+        let f = Fixture::default();
+        let cret = |address| usb::Found { serial: Some("test".into()), ..controller(address) };
+        let read = final_readback(&cret(3), &cret(5), &stages(), |_, defer| f.claim(defer), |_, _, _, _| Ok(cret(7))).unwrap();
+        verify_readback(&cret(5), &stages(), "5.23", read).unwrap();
     });
 }
 

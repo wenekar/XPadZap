@@ -6,7 +6,7 @@ use std::fs::File;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-pub(super) fn load(path: &Path, limit: u64, private: bool) -> Result<Vec<u8>, &'static str> {
+fn load(path: &Path, limit: u64, private: bool) -> Result<Vec<u8>, &'static str> {
     let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path).map_err(|_| "missing or inaccessible file")?;
     let m = file.metadata().map_err(|_| "cannot inspect file")?;
@@ -27,7 +27,7 @@ fn legacy_fault() -> proto::Fault {
 
 // A legacy journal has no persistent device binding. Require the exact failed
 // record and the two complete sessions even for the offline rehearsal.
-pub(crate) fn assess<'a>(dir: &Path, system: &Path, name: &str, data: &'a [u8]) -> Result<proto::Plan<'a>, &'static str> {
+fn assess<'a>(dir: &Path, system: &Path, name: &str, data: &'a [u8]) -> Result<proto::Plan<'a>, &'static str> {
     let (img, plan) = eligible_plan(name, data, None).map_err(|_| "unrecognized firmware file")?;
     if (img.vid, img.pid, img.major, img.minor, img.build) != (0x045e, 0x0b12, 5, 23, 6) {
         return Err("requires the pinned Series 1914 MERL 5.23.6 file");
@@ -53,7 +53,9 @@ pub(crate) fn assess<'a>(dir: &Path, system: &Path, name: &str, data: &'a [u8]) 
     if expected.to_string().as_bytes() != raw { return Err("not the legacy pre-data Series stop"); }
     let text = load(trace, 16_384, true)?;
     let header = report_header(name, data, model, (img.vid, img.pid, 0x0509), &img, &plan, Some(&fault));
-    let prefix = trace_prefix(&header, &fault.detail);
+    // The legacy stop predates this fork's protocol 2 version bump. Never
+    // match an arbitrary release or re-label a newly generated trace.
+    let prefix = trace_prefix("0.1.0", &header, &fault.detail);
     let body = std::str::from_utf8(&text).ok().and_then(|s| s.strip_prefix(&prefix)).ok_or("trace header mismatch")?;
     if !proto::recovery::matches_stop(&plan, body) { return Err("incomplete or different packet sequence"); }
     if load(&path, 8192, true)? != raw || load(trace, 16_384, true)? != text || load(&marker, 0, true).is_err() {
@@ -83,7 +85,7 @@ pub(crate) fn rehearsal_plan<'a>(name: &str, data: &'a [u8], body: &str) -> prot
     let (img, stages) = eligible_plan(name, data, None).unwrap();
     let f = legacy_fault();
     let header = report_header(name, data, model, (img.vid, img.pid, 0x0509), &img, &stages, Some(&f));
-    let text = trace_prefix(&header, &f.detail) + body;
+    let text = trace_prefix("0.1.0", &header, &f.detail) + body;
     let j = json!({"state":"failed", "model":"MERL", "file":name, "started":1, "from":"5.9.2709", "to":"5.23.6",
         "trace":trace, "fault":f.json(), "error":f.detail});
     journal::write_private(&trace, &text).unwrap();
@@ -102,6 +104,8 @@ pub(crate) fn rehearsal_plan<'a>(name: &str, data: &'a [u8], body: &str) -> prot
         assert!(check().is_err());
     }
     fs::write(&record, j.to_string()).unwrap();
+    fs::write(&trace, text.replacen("XPadZap 0.1.0", "XPadZap 0.2.0", 1)).unwrap();
+    assert_eq!(check().err(), Some("trace header mismatch"));
     fs::write(&trace, format!("{text} 50.000000 > 0c30000105\n")).unwrap();
     assert!(check().is_err());
     fs::remove_file(&trace).unwrap();

@@ -17,15 +17,18 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout, QWi
 from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QObject, QUrl, pyqtSlot, QProcess, QSize, QByteArray, QRectF, QPointF, QProcessEnvironment
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QDesktopServices, QColor, QPen, QBrush, QPolygonF
 
-APP_VERSION = "0.1.0"
-ENGINE_PROTOCOL = 1
+APP_VERSION = "0.2.0"
+ENGINE_PROTOCOL = 2
 APP_STAGE = "Alpha"   # Alpha or Beta; shown in the window title and in About, next to the version
-APP_TITLE = f"NerdZap - XPadZap v{APP_VERSION} ({APP_STAGE})"
-RECOVERY_URL = "https://nerdzap.com/tools/xpadzap-info/#recovery"
-CONTACT_URL = "https://nerdzap.com/contact/"
-GOOD_INTENT = ("XPadZap has been developed with good intentions, as a free tool for the Linux community. "
-               "I can't take responsibility for what happens to your controller, but I'm doing my best to make something good and useful.")
-TOOL_URL = "https://nerdzap.com/tools/xpadzap/"
+APP_TITLE = f"XPadZap Series v{APP_VERSION} ({APP_STAGE}) — Independent fork"
+SERIES_RISK = ("<b>Experimental Series 1914 upgrade.</b> Only one controller reached the target, across six separately "
+               "authorized attempts. This was not a one-pass upgrade. Sticks and triggers stopped working after a restart "
+               "even before data transfer. You could lose the controller permanently. Proceed only with independent recovery available.")
+DISCLAIMER = ("This independent fork is not endorsed by NerdZap or Microsoft. No warranty. Recovery is not guaranteed.")
+FORK_URL = "https://github.com/wenekar/XPadZap/tree/series-gui"
+SETUP_URL = FORK_URL + "#write-protection"
+STORAGE_WARNING = ("Installation disabled: persistent write protection unavailable. Check /var/lib/xpadzap and "
+                   "your data directory. Never delete an update record or run the updater as root.")
 
 
 def get_resource_path(relative_path):
@@ -124,6 +127,14 @@ def battery_state():
     return None, None
 
 
+def consent_time():
+    """Linux CLOCK_BOOTTIME counts suspend time. Never revive an old Yes after resume."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return None
+
+
 def inhibit_prefix():
     """Locate the helper, not a probe: only the inhibited command can acknowledge acquisition."""
     exe = shutil.which("systemd-inhibit")
@@ -172,10 +183,10 @@ class BeerButton(QPushButton):
     H = 34
 
     def __init__(self):
-        super().__init__("Buy me a beer")
+        super().__init__("Support upstream")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(self.H)
-        self.setToolTip("Buy me a beer (opens Buy Me a Coffee)")
+        self.setToolTip("Support NerdZap, the original author (opens Buy Me a Coffee)")
         self.setStyleSheet("QPushButton { background-color: #FFDD00; color: #000; border-radius: 8px; padding: 0 14px; font-weight: 700; }"
                            "QPushButton:hover { background-color: #ffe94d; }")
         self.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(BEER_PAGE)))
@@ -216,12 +227,55 @@ def device_selection(d):
     return f"{bus}:{address}:045e:{pid}:{firmware}"
 
 
+def valid_status_device(d):
+    return (device_selection(d) and isinstance(d.get("name"), str) and isinstance(d.get("level"), str)
+            and isinstance(d.get("code"), str) and type(d.get("readable")) is bool and isinstance(d.get("offers"), list)
+            and all(isinstance(o, dict) and isinstance(o.get("file"), str) and isinstance(o.get("version"), str)
+                    and re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,10}", o["version"])
+                    and o.get("direction") in DIR_TEXT and "downloaded" in o and "corrupt" in o
+                    for o in d["offers"]))
+
+
 def series_1914(d):
     return d.get("code") == "MERL" or str(d.get("pid")).lower() == "0b12"
 
 
 def verified_one_s(d):
     return (d.get("vid"), d.get("pid"), d.get("code"), d.get("level")) == ("045e", "02ea", "CRET", "verified")
+
+
+SERIES_MODEL = "Xbox Series X|S controller (model 1914)"
+SERIES_SOURCE = "5.9.2709"
+SERIES_TARGET = "5.23.6"
+
+
+def supported_series(d):
+    return (sys.platform == "linux" and d.get("downgrade") is False and d.get("name") == SERIES_MODEL
+            and (d.get("vid"), d.get("pid"), d.get("code"), d.get("level")) == ("045e", "0b12", "MERL", "limited"))
+
+
+def confirmation_candidate(d):
+    return verified_one_s(d) or (supported_series(d) and d.get("firmware") == "5.9")
+
+
+def complete_components(d, version, parts):
+    # The USB descriptor alone cannot distinguish the target from a partial update.
+    four = {"5.23.6": "5.23.330"}
+    if d["pid"] == "0b12":
+        four[SERIES_SOURCE] = "5.9.328"
+    elif d["pid"] == "02ea":
+        four["3.1.1221"] = "3.1.152"
+    else:
+        return False
+    return (isinstance(version, str) and version in four and d["firmware"] == version.rsplit(".", 1)[0]
+            and parts == [dict(stage=2, version=version), dict(stage=4, version=four[version]), dict(stage=3, version=version)])
+
+
+def confirmed_source(d, ex):
+    return (confirmation_candidate(d) and not ex.get("failed") and "protection_unavailable" not in ex and ex.get("unfinished") is False
+            and ex.get("restored") is True and ex.get("address") == d["address"]
+            and complete_components(d, ex.get("version"), ex.get("parts"))
+            and isinstance(ex.get("identity"), str) and re.fullmatch(r"[0-9a-f]{96}", ex["identity"]) is not None)
 
 
 def engine_object(line):
@@ -267,6 +321,8 @@ def stop_message(record):
         lines.append("; ".join(details))
     if record.get("trace"):
         lines.append(f"Trace file: {record['trace']}")
+    if record.get("record_saved") is False:
+        lines.append("Could not save the failure details. Keep this message private and preserve the original journal.")
     if (state == "failed" and not record.get("session_started") and fault.get("controller_state") == "untouched"
             and fault.get("code") in ("preflight", "preflight-refused")):
         lines.append("The engine reports no firmware write in this attempt. Stop and investigate the refusal.")
@@ -301,8 +357,15 @@ ONE_S_FILES = {
     "3.1.1221": "CRET_045E_02EA_v_3_1_1221_0_h_jTiIiA-dTfNAZIUbSuoMSX27Ig0xbGGxBRXtY1vHBbg=.bin",
 }
 
-ONE_S_SHA256 = {version: base64.urlsafe_b64decode(name.rsplit("_h_", 1)[1].removesuffix(".bin")).hex()
-                for version, name in ONE_S_FILES.items()}
+SERIES_FILE = "MERL_045E_0B12_v_5_23_6_0_h_jC-y7nRWRtQCHQCyi2rv6xtQpgikM6JG0r6lYE3A5pM=.bin"
+
+
+def pinned_digest(name):
+    return base64.urlsafe_b64decode(name.rsplit("_h_", 1)[1].removesuffix(".bin")).hex()
+
+
+ONE_S_SHA256 = {version: pinned_digest(name) for version, name in ONE_S_FILES.items()}
+SERIES_SHA256 = pinned_digest(SERIES_FILE)
 
 # Manifest order, not the order of the GUI's diagnostic queries. See proto::known_one_s_target.
 ONE_S_PLANS = {
@@ -313,38 +376,62 @@ ONE_S_PLANS = {
 }
 
 
-def known_one_s_file(version, name):
-    return (isinstance(version, str) and version in ONE_S_PLANS
-            and isinstance(name, str) and ONE_S_FILES.get(version) == name)
+# Series uses a different manifest order even though both targets report 5.23.6.
+SERIES_PLAN = ((2, "0x10005000", 0x22000, SERIES_TARGET), (4, "0x10027000", 0x7e000, "5.23.330"),
+               (3, "0x10027000", 0x7e000, SERIES_TARGET))
 
 
-def known_one_s_manual(path, result):
-    version = result.get("version")
-    return (known_one_s_file(version, os.path.basename(path))
-            and result.get("stages") == [dict(stage=s, addr=a, bytes=n, version=v) for s, a, n, v in ONE_S_PLANS[version]])
+def pinned_plan(device, version, name):
+    if device == "045e:0b12" and version == SERIES_TARGET and name == SERIES_FILE:
+        return SERIES_PLAN
+    if (device == "045e:02ea" and isinstance(version, str) and version in ONE_S_PLANS
+            and name == ONE_S_FILES[version]):
+        return ONE_S_PLANS[version]
+    return None
+
+
+def matches_plan(stages, plan):
+    return plan is not None and stages == [dict(stage=s, addr=a, bytes=n, version=v) for s, a, n, v in plan]
+
+
+def known_manual(path, result):
+    plan = pinned_plan(result.get("device"), result.get("version"), os.path.basename(path))
+    return matches_plan(result.get("stages"), plan)
 
 
 class FlashEvidence:
-    """Check the One S update stream independently of the dashboard's progress estimates."""
+    """Check the update stream independently of the dashboard's progress estimates."""
     def __init__(self, source, target, model, filename):
         self.source, self.target = source, target
         self.model, self.filename = model, filename
+        self.series = model == SERIES_MODEL
         self.same = source == target
+        # Zero-based indices into the manifest. Series writes 4, 3, then 2;
+        # stage_no and all readbacks still use manifest order (2, 4, 3).
+        self.order = (1, 2, 0) if self.series else (0, 1, 2)
         self.plan = None
         self.sessions = self.completed = self.matched = self.blocks = 0
         self.waiting = self.verified = False
 
     def accept_plan(self, j):
-        if self.plan or self.source not in ONE_S_PLANS or self.target not in ONE_S_PLANS:
+        if self.plan:
             return False
-        plan = ONE_S_PLANS[self.target]
+        if self.series:
+            if self.source != SERIES_SOURCE:
+                return False
+            code, digest = "MERL", SERIES_SHA256
+            plan = pinned_plan("045e:0b12", self.target, self.filename)
+        else:
+            if self.source not in ONE_S_PLANS or self.target not in ONE_S_PLANS:
+                return False
+            code, digest = "CRET", ONE_S_SHA256[self.target]
+            plan = pinned_plan("045e:02ea", self.target, self.filename)
         direction = "same version, different components" if self.same else version_direction(self.source, self.target)
         if (j.keys() != {"event", "model", "code", "file", "sha256", "from", "to", "direction", "unverified", "dry_run", "stages"}
                 or (j["from"], j["to"], j["direction"]) != (self.source, self.target, direction)
-                or (j["code"], j["model"], j["file"]) != ("CRET", self.model, self.filename)
-                or j["unverified"] is not False or j["dry_run"] is not False
-                or not known_one_s_file(self.target, self.filename) or j["sha256"] != ONE_S_SHA256[self.target]
-                or j["stages"] != [dict(stage=s, addr=a, bytes=n, version=v) for s, a, n, v in plan]):
+                or (j["code"], j["model"], j["file"]) != (code, self.model, self.filename)
+                or j["unverified"] is not self.series or j["dry_run"] is not False
+                or j["sha256"] != digest or not matches_plan(j["stages"], plan)):
             return False
         self.plan = plan
         self.waiting = True
@@ -355,7 +442,7 @@ class FlashEvidence:
             return False
         if not self.plan:
             # api::flash bypasses the journal and all sessions when preflight already matches.
-            return (self.same and self.target in ONE_S_PLANS and j.get("unchanged") is True and j.get("dry_run") is False
+            return (not self.series and self.same and self.target in ONE_S_PLANS and j.get("unchanged") is True and j.get("dry_run") is False
                     and j.keys() == {"ok", "restored", "version", "unchanged", "dry_run"})
         # A block event can mean either skip or data. Both paths still require a commit.
         limit = sum(n // 4096 for _, _, n, _ in self.plan) if self.completed else 0
@@ -388,17 +475,22 @@ class FlashEvidence:
             return True
         if self.waiting:
             return False
-        # The two approved tuples differ in every component. On each return the
-        # engine emits all prior matches, in plan order, before any new blocks.
+        # On every return, prior matches must appear in plan order before any new blocks.
         count = len(self.plan)
         expected = count if self.same else self.completed
         if ev in ("matched", "block"):
-            if (self.matched >= count or type(j.get("stage_no")) is not int or j["stage_no"] != self.matched + 1
-                    or j.get("stage_count") != count or j.get("stage") != self.plan[self.matched][0]):
+            if self.matched >= count:
                 return False
             if ev == "matched":
                 if self.matched >= expected or j.keys() != {"event", "stage", "stage_no", "stage_count"}:
                     return False
+                index = sorted(self.order[:expected])[self.matched]
+            else:
+                index = self.order[self.matched]
+            if (type(j.get("stage_no")) is not int or j["stage_no"] != index + 1
+                    or j.get("stage_count") != count or j.get("stage") != self.plan[index][0]):
+                return False
+            if ev == "matched":
                 self.matched += 1
                 return True
         if self.matched != expected:
@@ -413,7 +505,7 @@ class FlashEvidence:
             return self.verified
         if self.matched == count:
             return False
-        total = self.plan[self.matched][2] // 4096
+        total = self.plan[self.order[self.matched]][2] // 4096
         if ev == "block":
             if (j.keys() != {"event", "stage", "stage_no", "stage_count", "done", "total"}
                     or j["total"] != total or type(j["done"]) is not int or j["done"] != self.blocks + 1 or j["done"] > total):
@@ -635,9 +727,9 @@ class XPadZapApp(QMainWindow):
         self.check_proc = None
         self.fw_dir = ""
         self.status_proc = None
+        self.pending_install = None
         self.dl_proc = None
-        self.dl_buf = ""
-        self.dl_file = None
+        self.dl_buf = b""
         self.man_proc = None
         self.manual_result = None
         self.sig = None
@@ -698,12 +790,10 @@ class XPadZapApp(QMainWindow):
         # HEADER
         header_h = QHBoxLayout()
         header_h.setContentsMargins(5, 0, 5, 0)
-        logo_lbl = QLabel("<a href='https://nerdzap.com' style='text-decoration: none;'><span style='color: white;'>NERD</span><span style='color: #e67e22;'>ZAP</span></a>"
-                          "<span style='color: #8b949e; font-size: 14px; font-weight: normal; letter-spacing: 0;'>&nbsp;&nbsp;XPadZap</span>")
+        logo_lbl = QLabel("<span style='color:white;'>XPad</span><span style='color:#f5a623;'>Zap</span>"
+                          "<span style='color:#c9d1d9; font-size:15px; letter-spacing:0;'>&nbsp;&nbsp;Series · Independent fork</span>")
         logo_lbl.setStyleSheet("font-size: 26px; font-weight: 900; font-family: 'Arial Black', 'Segoe UI Black', sans-serif; letter-spacing: -1px;")
         logo_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        logo_lbl.setOpenExternalLinks(True)
-        logo_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
         about_b = QPushButton("About")
         about_b.setObjectName("aboutBtn")
         about_b.setFixedWidth(70)
@@ -721,7 +811,7 @@ class XPadZapApp(QMainWindow):
         s_layout.setContentsMargins(0, 0, 4, 0)
         self.flash_banner = QLabel("<div style='font-size: 17px;'>DO NOT UNPLUG THE CONTROLLER</div>"
                                    "<div style='font-size: 13px;'>DO NOT CLOSE THIS WINDOW OR PUT THE DEVICE TO SLEEP</div>"
-                                   "<div style='font-size: 11px; font-weight: normal;'>It takes a few minutes and the controller restarts several times.</div>")
+                                   "<div style='font-size: 11px; font-weight: normal;'>The controller will restart several times. Wait for the final checks.</div>")
         self.flash_banner_base = self.flash_banner.text()
         self.flash_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.flash_banner.setStyleSheet("background-color: #5c1111; color: #ffb4ae; border: 2px solid #f85149; border-radius: 6px; padding: 8px; font-weight: 900;")
@@ -759,6 +849,7 @@ class XPadZapApp(QMainWindow):
         self.ctl_info = QLabel("Plug your Xbox controller in with a USB cable.")
         self.ctl_info.setWordWrap(True)
         self.ctl_info.setTextFormat(Qt.TextFormat.RichText)
+        self.ctl_info.linkActivated.connect(lambda url: QDesktopServices.openUrl(QUrl(SETUP_URL)) if url == SETUP_URL else None)
         self.ctl_info.setStyleSheet("color: #8b949e;")
         ctl_v.addLayout(ctl_h)
         info_h = QHBoxLayout()
@@ -856,19 +947,18 @@ class XPadZapApp(QMainWindow):
         safe_h = QHBoxLayout()
         self.ack_cb = QCheckBox()
         self.ack_cb.stateChanged.connect(self.check_ready_state)
-        ack_txt = ClickLabel(self.ack_cb,
-            "I understand this is early software. If something goes wrong during an update, my controller could stop working, and I accept the risk. "
-            f"Don't unplug it or let anything interrupt the update. <a href='{RECOVERY_URL}' style='color:#e67e22;'>Recovery guide</a>")
-        ack_txt.setWordWrap(True)
-        ack_txt.setTextFormat(Qt.TextFormat.RichText)
-        ack_txt.linkActivated.connect(lambda u: QDesktopServices.openUrl(QUrl(u)))
-        ack_txt.setStyleSheet("font-weight: normal;")
+        self.ack_text = ("I understand this is early software. My controller could stop working permanently, and I accept the risk. "
+                         "I will keep it plugged in and prevent interruptions.")
+        self.ack_label = ClickLabel(self.ack_cb, self.ack_text)
+        self.ack_label.setWordWrap(True)
+        self.ack_label.setTextFormat(Qt.TextFormat.RichText)
+        self.ack_label.setStyleSheet("font-weight: normal;")
         safe_info_b = QPushButton("i")
         safe_info_b.setFixedSize(20, 20)
         safe_info_b.setProperty("class", "infoBtn")
         safe_info_b.clicked.connect(self.show_risks)
         safe_h.addWidget(self.ack_cb, 0, Qt.AlignmentFlag.AlignTop)
-        safe_h.addWidget(ack_txt, 1)
+        safe_h.addWidget(self.ack_label, 1)
         safe_h.addWidget(safe_info_b, 0, Qt.AlignmentFlag.AlignTop)
         safe_v.addLayout(safe_h)
         safe_g.setLayout(safe_v)
@@ -972,7 +1062,7 @@ class XPadZapApp(QMainWindow):
         self.core = core_path()
         if not self.core:
             QTimer.singleShot(200, lambda: QMessageBox.critical(self, "Engine Missing",
-                "The XPadZap engine (xpadzap-core) was not found next to the app. Please download XPadZap again."))
+                "The matching XPadZap Series engine was not found. See README.md for build and setup instructions."))
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll_status)
         self.exact = {}          # dev_key -> most recent user-requested firmware check
@@ -1039,18 +1129,20 @@ class XPadZapApp(QMainWindow):
         self.dots = (self.dots + 1) % 4
         self.start_b.setText(f"UPDATE IN PROGRESS{'.' * self.dots}")
         secs = int(time.time() - getattr(self, "upd_t0", time.time()))
-        self.elapsed_lbl.setText(f"Time so far: {secs // 60}:{secs % 60:02d}. This usually takes 3 to 5 minutes.")
+        self.elapsed_lbl.setText(f"Time so far: {secs // 60}:{secs % 60:02d} · Keep this computer awake.")
 
     def render_stages(self):
         rows = []
-        for i in range(1, self.stage_n + 1):
-            label = f"Part {i} of {self.stage_n}"
+        # Keep manifest indices as keys, but display the actual write order.
+        for step, index in enumerate(self.flash_evidence.order[:self.stage_n], 1):
+            i = index + 1
+            label = f"Part {step} of {self.stage_n}"
             if i in self.stage_ids:
                 label += f" (stage {self.stage_ids[i]})"
             if i == self.stage_cur and self.stage_failed:
                 rows.append(f"<b style='color:#FF4444;'>✗ {label}: stopped</b>")
             elif i in self.stage_matched:
-                rows.append(f"<span style='color:#3ecf8e;'>✓ {label}: version matched</span>")
+                rows.append(f"<span style='color:#9cc9ff;'>• {label}: version matched</span>")
             elif i == self.stage_cur:
                 rows.append(f"<b style='color:#e67e22;'>▶ {label}: {self.stage_pct}%</b>")
             elif self.stage_failed:
@@ -1127,7 +1219,7 @@ class XPadZapApp(QMainWindow):
         """Only a compatible status with an explicit null can clear an engine stop."""
         intr = data.get("interrupted")
         known_record = isinstance(intr, dict) and intr.get("state") in ("running", "failed", "unverified", "unknown")
-        # Older 0.1.0 engines could ignore --device. Reject them before any controller operation.
+        # Older engines lack the Series confirmation contract or could ignore --device.
         compatible = (data.get("version") == APP_VERSION and type(data.get("flash_enabled")) is bool
                       and type(data.get("protocol")) is int and data["protocol"] == ENGINE_PROTOCOL
                       and "interrupted" in data and (intr is None or known_record))
@@ -1136,7 +1228,12 @@ class XPadZapApp(QMainWindow):
         elif not self.interrupted:
             self.interrupted = self.local_failure or {"state": "unknown", "error": "Update journal status is unavailable."}
         if self.interrupted:
-            self.resume_lbl.setText(stop_message(self.interrupted))
+            message = stop_message(self.interrupted)
+            if self.local_failure and self.interrupted is not self.local_failure:
+                local = stop_message(self.local_failure)
+                if local != message:
+                    message += "\n\nThis window's last attempt:\n" + local
+            self.resume_lbl.setText(message)
             if self.start_mode == "install":
                 self.status_lbl.setText("Update unresolved. See warning above.")
         elif self.status_lbl.text().startswith("Update unresolved"):
@@ -1150,15 +1247,19 @@ class XPadZapApp(QMainWindow):
         except RuntimeError:
             return   # the window was closed while this check was still finishing
         p.deleteLater()
+        pending = None
         if p is self.status_proc:
             self.status_proc = None
+            pending, self.pending_install = self.pending_install, None
         try:
             data = engine_object(out.decode("utf-8"))
             if (p.exitCode() != 0 or p.exitStatus() != QProcess.ExitStatus.NormalExit
                     or not isinstance(data.get("devices"), list) or not all(isinstance(d, dict) for d in data["devices"])):
                 raise ValueError("invalid status")
             devices = data["devices"]
-            if (not all(device_selection(d) for d in devices)
+            if (not all(valid_status_device(d) for d in devices)
+                    or not isinstance(data.get("usb_error", ""), str) or not isinstance(data.get("catalogue", {}), dict)
+                    or not isinstance(data.get("fw_dir", ""), str)
                     or len({(d["bus"], d["address"]) for d in devices}) != len(devices)):
                 raise ValueError("invalid or ambiguous USB selection")
             self.status_fails = 0
@@ -1176,7 +1277,7 @@ class XPadZapApp(QMainWindow):
                 self.spin_tick(reset=True)
             if self.status_fails == 3:
                 self.log(f"The XPadZap engine did not answer (exit code {p.exitCode()}).")
-                self.ctl_info_tpl = "<span style='color:#FF4444;'>XPadZap's engine isn't responding. Download XPadZap again, and check that your Home folder and /tmp allow running programs.</span>"
+                self.ctl_info_tpl = "<span style='color:#FF4444;'>The Series engine isn't responding. Check the matching fork build and permissions to run it.</span>"
                 self.spin_tick(reset=True)
             return
         self.fw_dir = data.get("fw_dir", "")
@@ -1200,7 +1301,7 @@ class XPadZapApp(QMainWindow):
             self.ack_cb.setChecked(False)
         else:
             ex["address"] = d["address"]
-            if not self.flash_enabled or not verified_one_s(d):
+            if not self.flash_enabled or not confirmation_candidate(d):
                 ex.pop("identity", None)
                 self.ack_cb.setChecked(False)
         sig = json.dumps([self.devices, self.usb_error, self.flash_enabled, self.interrupted,
@@ -1212,6 +1313,14 @@ class XPadZapApp(QMainWindow):
             self.check_ready_state()
         if not self._fitted:
             QTimer.singleShot(0, self.fit_window)
+        if pending and not self.quit_after:
+            deadline, consent = pending
+            now = consent_time()
+            if now is not None and now <= deadline and QApplication.activeModalWidget() is None:
+                self.install_confirmed(*consent)
+            else:
+                self.ack_cb.setChecked(False)
+                self.check_ready_state()
 
     def populate_controllers(self):
         prev = self.ctl_drop.currentData()
@@ -1257,8 +1366,13 @@ class XPadZapApp(QMainWindow):
         self.fw_drop.blockSignals(True)
         self.fw_drop.clear()
         info = []
+        series = d is not None and series_1914(d)
+        series_ack = " <b>I have independent recovery available for this experimental Series 1914 upgrade.</b>"
+        self.ack_label.setText(self.ack_text + (series_ack if series else ""))
+        self.fw_note.setText("Series 1914 · Only the original Microsoft MERL 5.23.6 file is supported. No downgrade, reinstall or recovery."
+                             if series else "Files come straight from Microsoft's servers and are checked before they can be used.")
         if self.usb_error and not self.devices:
-            info.append(f"<span style='color:#FF4444;'>XPadZap can't use USB: {self.usb_error}</span>")
+            info.append(f"<span style='color:#FF4444;'>XPadZap can't use USB: {html.escape(self.usb_error)}</span>")
         need_perm = bool(not self.interrupted and d and not d["readable"] and d.get("code") and d["level"] != "unsupported")
         self.perm_btn.setVisible(need_perm)
         if need_perm and not getattr(self, "_grew_for_perm", False):
@@ -1281,16 +1395,26 @@ class XPadZapApp(QMainWindow):
                 info.append("<span style='color:#f0b429;'>This system has no Xbox controller driver loaded (xpad or xone). The controller can be seen on USB, but reading and updating may not work, and Test Controller cannot. Some live USB images are built this way.</span>")
             if d["level"] == "unsupported":
                 info.append("XPadZap can't update this type of controller yet.")
-            elif series_1914(d):
-                info.append("<span style='color:#f0b429;'>Series 1914 updates are experimental and disabled here. A healthy 5.9 upgrade has not been proven on hardware. Downloads and version checks do not establish write safety or recovery.</span>")
+            elif series:
+                info.append("<span style='color:#f0b429;'>Series 1914 · experimental upgrade only: 5.9.2709 → 5.23.6.</span>")
+                if not supported_series(d):
+                    info.append("Installation disabled: a matching Series 1914 on Linux is required.")
+                elif full == SERIES_TARGET and not ex.get("unfinished"):
+                    info.append("All three components report the target versions. No reinstall is available.")
+                elif not confirmation_candidate(d):
+                    info.append("USB 5.9 is required to start. A rounded USB version cannot confirm completion.")
+                elif self.flash_enabled and not self.interrupted:
+                    info.append("Have independent recovery available. Even a restart can leave sticks and triggers unusable.")
             elif d["level"] != "verified":
                 info.append("<span style='color:#f0b429;'>Updates are disabled for this unverified model.</span>")
             if not self.flash_enabled:
                 info.append("<span style='color:#f0b429;'>This engine cannot install firmware.</span>")
-            elif verified_one_s(d) and not self.interrupted:
+            elif confirmation_candidate(d) and not self.interrupted:
                 if not ex:
                     info.append("Installation requires an exact firmware check and return of the input device.")
-                elif full and not ex.get("identity"):
+                elif "protection_unavailable" in ex:
+                    info.append(f"{STORAGE_WARNING} <a href='{SETUP_URL}'>Setup instructions</a>")
+                elif full and not ex.get("unfinished") and not ex.get("identity"):
                     info.append("Installation disabled: the engine could not confirm a stable USB port and readable serial number.")
             if ex.get("failed"):
                 info.append(f"<span style='color:#FF4444;'>Firmware check failed: {html.escape(ex['error'])}. Installation disabled.</span>")
@@ -1302,14 +1426,17 @@ class XPadZapApp(QMainWindow):
                 info.append("<span style='color:#FF4444;'>Unrecognized or inconsistent component versions. Stop; do not install firmware.</span>")
             if len(self.devices) > 1 and not self.interrupted:
                 info.append("<span style='color:#f0b429;'>More than one controller is connected. Unplug the others first.</span>")
-            offers = sorted(d["offers"], key=lambda o: [int(x) for x in o["version"].split(".")], reverse=True)
+            offers = d["offers"]
+            if series:
+                offers = [o for o in offers if o["file"] == SERIES_FILE and o["version"] == SERIES_TARGET]
+            offers = sorted(offers, key=lambda o: [int(x) for x in o["version"].split(".")], reverse=True)
             dirs = {o["file"]: self.offer_direction(d, o) for o in offers}
             newest_v = offers[0]["version"] if offers else ""
             if not d.get("downgrade", False):
                 if any(dirs[o["file"]] == "downgrade" for o in offers):
                     info.append("<span style='color:#8b949e;'>Going back to older firmware is not offered by this model.</span>")
                 offers = [o for o in offers if dirs[o["file"]] == "upgrade" or (dirs[o["file"]] == "same" and o["version"] == newest_v)]
-            if offers and not (self.interrupted or ex.get("failed") or ex.get("unfinished")):
+            if offers and not (series or self.interrupted or ex.get("failed") or ex.get("unfinished")):
                 newest = offers[0]
                 nd = dirs[newest["file"]]
                 if nd == "upgrade":
@@ -1323,16 +1450,18 @@ class XPadZapApp(QMainWindow):
             for o in offers:
                 dr = dirs[o["file"]]
                 tag = DIR_TEXT.get(dr, "") if (dr != "same" or full) else ""
-                if (self.interrupted or not verified_one_s(d) or not self.flash_enabled
-                        or not known_one_s_file(o["version"], o["file"]) or (full and not ex.get("identity"))):
+                if (self.interrupted or not confirmation_candidate(d) or not self.flash_enabled
+                        or not pinned_plan(f"{d['vid']}:{d['pid']}", o["version"], o["file"]) or (full and not ex.get("identity"))):
                     tag = "Download only"
                 elif ex.get("unfinished") or ex.get("failed"):
                     tag = "Not verified"
+                elif series:
+                    tag = "Experimental upgrade" if confirmed_source(d, ex) else "Exact check required"
                 state = "" if o["downloaded"] else (" (damaged, download again)" if o["corrupt"] else " (download needed)")
                 o = dict(o); o["direction"] = dr
                 self.fw_drop.addItem(f"{o['version']} - {tag}{state}" if tag else f"{o['version']}{state}", o)
             if not offers:
-                self.fw_drop.addItem("No firmware versions listed for this controller" if not d["offers"] else "No newer firmware to install")
+                self.fw_drop.addItem("No firmware versions listed for this controller" if not d["offers"] else "No eligible firmware listed")
         idx = -1
         if isinstance(prev, dict):
             for i in range(self.fw_drop.count()):
@@ -1375,12 +1504,13 @@ class XPadZapApp(QMainWindow):
     # ---------- download ----------
     def start_download(self):
         o = self.current_offer()
-        if not o or not self.core or not self.idle() or self.start_mode != "install":
+        if (not o or not self.core or not self.idle() or self.start_mode != "install"
+                or self.man_cb.isChecked() or o.get("downloaded") is not False):
             return
         self.busy = True
         self.dl_error = ""
-        self.dl_file = o["file"]
-        self.dl_buf = ""
+        self.dl_ok = False
+        self.dl_buf = b""
         self.dl_btn.setEnabled(False)
         self.set_locked(True)
         self.pbar.setValue(0)
@@ -1390,8 +1520,9 @@ class XPadZapApp(QMainWindow):
         p = QProcess(self)
         p.readyReadStandardOutput.connect(lambda: self.dl_read(p))
         p.finished.connect(lambda *_: self.dl_finished(p))
-        p.start(self.core, ["download", o["file"]])
+        p.errorOccurred.connect(lambda err: self.dl_finished(p) if err == QProcess.ProcessError.FailedToStart else None)
         self.dl_proc = p
+        p.start(self.core, ["download", o["file"]])
         self.check_ready_state()
 
     def set_locked(self, locked):
@@ -1402,25 +1533,33 @@ class XPadZapApp(QMainWindow):
             self.check_ready_state()
 
     def dl_read(self, p):
-        self.dl_buf += bytes(p.readAllStandardOutput()).decode("utf-8", "replace")
-        while "\n" in self.dl_buf:
-            ln, self.dl_buf = self.dl_buf.split("\n", 1)
+        self.dl_buf += bytes(p.readAllStandardOutput())
+        while b"\n" in self.dl_buf:
+            ln, self.dl_buf = self.dl_buf.split(b"\n", 1)
             try:
-                j = json.loads(ln)
-            except Exception:
-                continue
-            if "done" in j and j.get("total"):
-                pct = int(100 * j["done"] / j["total"])
+                j = engine_object(ln.decode("utf-8"))
+            except (ValueError, RecursionError):
+                j = {}
+            if "error" in j:
+                self.dl_error = str(j["error"] or "Download failed.")
+            elif not self.dl_ok and j.keys() == {"ok"} and j["ok"] is True:
+                self.dl_ok = True
+            elif (not self.dl_ok and j.keys() == {"done", "total"} and type(j["done"]) is int and type(j["total"]) is int
+                  and 0 <= j["done"] <= 16 * 1024 * 1024 and (j["total"] == 0 or j["total"] >= j["done"])):
+                if not j["total"]:
+                    continue  # HTTP response without Content-Length
+                pct = min(99, 100 * j["done"] // j["total"])
                 self.pbar.setValue(pct)
-                if pct >= getattr(self, "dl_next", 25):
+                if pct >= self.dl_next:
                     self.log(f"  {pct}% ({j['done'] // 1024} KB of {j['total'] // 1024} KB)")
                     self.dl_next = pct + 25
-            if "error" in j:
-                self.dl_error = j["error"]
+            else:
+                self.dl_error = "Invalid download response from the engine."
 
     def dl_finished(self, p):
         self.dl_read(p)
-        ok = p.exitCode() == 0
+        ok = (self.dl_ok and not self.dl_error and not self.dl_buf and p.exitCode() == 0
+              and p.exitStatus() == QProcess.ExitStatus.NormalExit)
         p.deleteLater()
         self.dl_proc = None
         self.busy = False
@@ -1435,7 +1574,7 @@ class XPadZapApp(QMainWindow):
             self.pbar.setValue(0)
             self.status_lbl.setText("Download failed.")
             self.log("Download failed.")
-            QMessageBox.critical(self, "Download Failed", getattr(self, "dl_error", "The download did not finish.") + "\n\nCheck your internet connection and try again.")
+            QMessageBox.critical(self, "Download Failed", self.dl_error or "The engine did not confirm the download.")
         self.sig = None
         self.poll_status()
 
@@ -1449,7 +1588,7 @@ class XPadZapApp(QMainWindow):
             box.setTextFormat(Qt.TextFormat.RichText)
             box.setText("<b>Only use this if you know exactly what you are doing.</b><br><br>"
                 "A wrong or damaged firmware file can stop a controller working. XPadZap checks the file, but it can't make a bad file safe. "
-                "Only use files from Microsoft or a source you trust.<br><br>" + GOOD_INTENT)
+                "Use only the original Microsoft file with its original name. For Series 1914, only MERL 5.23.6 is eligible.<br><br>" + DISCLAIMER)
             okb = box.addButton("I understand", QMessageBox.ButtonRole.AcceptRole)
             esc = box.addButton(QMessageBox.StandardButton.Cancel)
             esc.hide()                     # closing the window (or Esc) counts as changing your mind
@@ -1504,8 +1643,8 @@ class XPadZapApp(QMainWindow):
                 raise ValueError("invalid manual file response")
             if r["ok"] and (p.exitCode() or p.exitStatus() != QProcess.ExitStatus.NormalExit or r.get("error")):
                 raise ValueError("failed manual file check")
-            if r["ok"] and r.get("device") == "045e:02ea" and not known_one_s_manual(path, r):
-                r = {"ok": False, "notes": ["Not a supported One S firmware file and layout."], "stages": []}
+            if r["ok"] and not known_manual(path, r):
+                r = {"ok": False, "notes": ["Not a supported firmware file and layout for this model."], "stages": []}
         except ValueError:
             r = {"ok": False, "notes": ["The engine did not return a valid file check."], "stages": []}
         self.manual_result = dict(r, path=path)
@@ -1514,9 +1653,9 @@ class XPadZapApp(QMainWindow):
         head = "File checks passed. This does not authorize installation." if r.get("ok") else "This file cannot be used."
         txt = f"<span style='color:{col};'><b>{head}</b></span>"
         if r.get("version"):
-            txt += f"<br>For device {r.get('device', '?')}, firmware {r['version']}"
+            txt += f"<br>For device {html.escape(str(r.get('device', '?')))}, firmware {html.escape(str(r['version']))}"
         for n in r.get("notes", []):
-            txt += f"<br><span style='color:#8b949e;'>- {n}</span>"
+            txt += f"<br><span style='color:#8b949e;'>- {html.escape(str(n))}</span>"
         self.man_result.setText(txt)
         self.check_ready_state()
 
@@ -1601,23 +1740,24 @@ class XPadZapApp(QMainWindow):
             return False, "XPadZap can't update this type of controller yet."
         if not d["readable"]:
             return False, "XPadZap isn't allowed to talk to the controller yet. Use the one-time setup button in Step 1 (unplug and replug the controller if it still says so afterwards)."
-        if not verified_one_s(d):
-            return False, "Installation is disabled for experimental or unverified controllers."
+        if not (verified_one_s(d) or supported_series(d)):
+            return False, "Installation is disabled for this controller."
         if not self.flash_enabled:
             return False, "This engine cannot install firmware."
         if not self.can_check_firmware(d):
             return False, "One controller with a working USB connection and controller driver is required."
         ex = self.exact.get(dev_key(d)) or {}
-        if (ex.get("version") not in ONE_S_PLANS or ex.get("failed") or ex.get("unfinished") is not False
-                or ex.get("restored") is not True or ex.get("address") != d["address"]):
-            return False, "A successful exact firmware check and input device restoration are required (Step 1)."
-        if not ex.get("identity"):
-            return False, "Installation requires a matching engine, a stable USB port and a readable controller serial number."
+        if not confirmation_candidate(d):
+            return False, "Series 1914 upgrades require USB 5.9 and all three source components. No reinstalls."
+        if "protection_unavailable" in ex:
+            return False, STORAGE_WARNING
+        if not confirmed_source(d, ex):
+            return False, "Check exact firmware in Step 1. Installation requires complete versions, restored input and a stable USB identity."
         if self.man_cb.isChecked():
             path = self.man_input.text()
             if not (self.man_proc is None and self.manual_result and self.manual_result.get("ok") is True
                     and self.manual_result.get("device") == f"{d['vid']}:{d['pid']}"
-                    and self.manual_result.get("path") == path and known_one_s_manual(path, self.manual_result)):
+                    and self.manual_result.get("path") == path and known_manual(path, self.manual_result)):
                 return False, "Choose a firmware file that passes the checks in Step 3."
             if not d.get("downgrade", False) and version_direction(self.full_version(d) or d["firmware"], str(self.manual_result.get("version", ""))) == "downgrade":
                 return False, "That file is older than the firmware on the controller. Going back to older firmware is not supported for this model."
@@ -1625,8 +1765,10 @@ class XPadZapApp(QMainWindow):
             o = self.current_offer()
             if not o:
                 return False, "Choose a firmware version in Step 2."
-            if not known_one_s_file(o.get("version"), o.get("file")):
+            if not pinned_plan(f"{d['vid']}:{d['pid']}", o.get("version"), o.get("file")):
                 return False, "This firmware is for download and offline inspection only."
+            if not os.path.isabs(self.fw_dir) or "\0" in self.fw_dir:
+                return False, "Firmware folder unavailable. Check the engine status."
             if o.get("downloaded") is not True or o.get("corrupt") is not False:
                 return False, "Download the firmware version first (Step 2)."
         if not self.ack_cb.isChecked():
@@ -1715,9 +1857,9 @@ class XPadZapApp(QMainWindow):
         self.ver_selection = device_selection(d)
         self.ver_address = d["address"]
         self.exact[self.ver_key] = {"pending": True, "address": self.ver_address}
-        self.ver_buf = ""
+        self.ver_buf = b""
         p = QProcess(self)
-        p.readyReadStandardOutput.connect(lambda: setattr(self, "ver_buf", self.ver_buf + bytes(p.readAllStandardOutput()).decode("utf-8", "replace")))
+        p.readyReadStandardOutput.connect(lambda: setattr(self, "ver_buf", self.ver_buf + bytes(p.readAllStandardOutput())))
         p.finished.connect(lambda *_: self.version_finished(p))
         self.ver_process_error = False
         p.errorOccurred.connect(lambda err: self.version_process_error(p, err))
@@ -1725,7 +1867,7 @@ class XPadZapApp(QMainWindow):
         self.sig = None
         self.set_checking(True)
         self.populate_versions()
-        self.ver_for_confirmation = self.flash_enabled and verified_one_s(d)
+        self.ver_for_confirmation = self.flash_enabled and confirmation_candidate(d)
         args = ["version", "--device", self.ver_selection]
         if self.ver_for_confirmation:
             args.append("--for-confirmation")
@@ -1744,27 +1886,25 @@ class XPadZapApp(QMainWindow):
 
     def version_finished(self, p):
         self.set_checking(False)
-        self.ver_buf += bytes(p.readAllStandardOutput()).decode("utf-8", "replace")
+        self.ver_buf += bytes(p.readAllStandardOutput())
         p.deleteLater()
         if p is self.check_proc:
             self.check_proc = None
         if self.quit_after:
-            self.ver_buf = ""
+            self.ver_buf = b""
             self.exact.clear()
             return
         d = self.current_device()
         try:
-            j = json.loads(self.ver_buf)
-            if not isinstance(j, dict):
-                raise ValueError("invalid version reply")
-        except ValueError:
-            j = {"error": "invalid or missing engine reply"}
-        self.ver_buf = ""
+            j = engine_object(self.ver_buf.decode("utf-8"))
+        except (ValueError, RecursionError):
+            j = {"error": "missing or inconsistent version response"}
+        self.ver_buf = b""
         k = self.ver_key
         if k in self.exact and d and dev_key(d) == k:
             errors = []
             if (self.ver_process_error or p.exitCode() or p.exitStatus() != QProcess.ExitStatus.NormalExit
-                    or j.get("ok") is not True or j.get("error")):
+                    or j.get("ok") is not True or "error" in j):
                 errors.append(str(j.get("error") or "missing or inconsistent version response"))
             else:
                 # Failed queries can still restore input, without success-only USB or part metadata.
@@ -1787,15 +1927,14 @@ class XPadZapApp(QMainWindow):
                 self.log("Couldn't check the controller firmware.")
             else:
                 unfinished = j.get("unfinished") is not False
-                if d.get("pid") == "02ea":
-                    main = j["version"]
-                    four = {"3.1.1221": "3.1.152", "5.23.6": "5.23.330"}.get(main)
-                    unfinished = (unfinished or parts[1]["version"] != four or parts[2]["version"] != main
-                                  or d["firmware"] != main.rsplit(".", 1)[0])
+                if d["pid"] in ("02ea", "0b12"):
+                    unfinished = unfinished or not complete_components(d, j["version"], parts)
                 self.exact[k] = {"version": j["version"], "unfinished": unfinished,
                                  "parts": parts, "restored": True, "address": j["address"]}
                 if unfinished:
                     self.status_lbl.setText("Unrecognized or inconsistent component versions. Stop.")
+                elif "protection_unavailable" in j:
+                    self.exact[k]["protection_unavailable"] = True
                 elif (self.ver_for_confirmation and isinstance(j.get("identity"), str)
                       and re.fullmatch(r"[0-9a-f]{96}", j["identity"])):
                     self.exact[k]["identity"] = j["identity"]
@@ -1815,9 +1954,9 @@ class XPadZapApp(QMainWindow):
         self.exact_lbl.setVisible(self.can_check_firmware(d))
         if self.start_mode != "install":
             return
-        self.ack_cb.setEnabled(bool(d and self.flash_enabled and verified_one_s(d)
-                                    and self.can_check_firmware(d) and self.full_version(d)
-                                    and self.exact[dev_key(d)].get("identity")))
+        self.ack_cb.setEnabled(bool(d and self.flash_enabled and self.can_check_firmware(d)
+                                    and confirmed_source(d, self.exact.get(dev_key(d), {}))))
+        self.start_b.setText("Install Experimental Upgrade" if d and series_1914(d) else "Install Firmware")
         ok, why = self.requirements()
         self.start_b.setEnabled(ok)
         self.start_b.setToolTip(why)
@@ -1841,7 +1980,8 @@ class XPadZapApp(QMainWindow):
         path, target, manual = self.install_selection()
         if not path or not target:
             return QMessageBox.warning(self, "Not Ready Yet", "XPadZap could not read the version of that firmware file.")
-        what = f"firmware {target}" + (f" ({os.path.basename(path)})" if manual else "")
+        series = supported_series(d)
+        what = f"{'MERL ' if series else ''}firmware {target}" + (f" ({os.path.basename(path)})" if manual else "")
         self.upd_from = self.full_version(d)
         self.upd_to = target
         proof = self.exact[dev_key(d)]["identity"]
@@ -1858,18 +1998,36 @@ class XPadZapApp(QMainWindow):
                         else "No automatic sleep protection is available.")
         self.dialog_hold = True
         try:
-            r = QMessageBox.question(self, "Install firmware",
-                f"Install {html.escape(what)} on your {html.escape(d['name'])} (now reporting {self.upd_from})?<br>"
-                "Don't unplug it or let anything interrupt the update. Recovery is not guaranteed.<br><br>"
+            risk = (SERIES_RISK + "<br><br>Once started, the updater may need to finish both application stages "
+                    "even after a stop request. Keep the controller connected.<br><br>" if series else "")
+            r = QMessageBox.question(self, "Experimental Series 1914 upgrade" if series else "Install firmware",
+                f"Install {html.escape(what)} on your {html.escape(d['name'])} (now reporting {self.upd_from})?<br><br>"
+                f"{risk}Don't unplug it or let anything interrupt the update. Recovery is not guaranteed.<br><br>"
                 f"<b>{sleep_notice}</b> Sleep can leave the controller unusable. Choose Yes only if you can "
                 "keep this computer awake for the entire update without automatic protection.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            accepted_at = consent_time()
         finally:
             self.dialog_hold = False
             self.check_ready_state()
         if self.quit_after or r != QMessageBox.StandardButton.Yes:
             return
-        # the dialog can take a while: make sure the same controller and the same conditions still hold
+        # A periodic poll may have started inside the modal dialog. Never launch
+        # on stale status or hold consent indefinitely waiting for a stuck poll.
+        if accepted_at is None:
+            return QMessageBox.warning(self, "Not Ready Yet", "Cannot check the Linux boot clock. Installation disabled.")
+        # Allow up to five seconds for discovery and a bounded interval for
+        # process startup and the inhibitor. Check again before sending proof.
+        self.proof_deadline = accepted_at + 12
+        consent = (d, path, target, manual, proof, confirmed, pre)
+        if self.status_proc is not None:
+            self.pending_install = (accepted_at + 5, consent)
+            return
+        self.install_confirmed(*consent)
+
+    def install_confirmed(self, d, path, target, manual, proof, confirmed, pre):
+        # The dialog can take a while: recheck the exact selection and proof.
+        series = supported_series(d)
         ok2, why2 = self.requirements()
         d2 = self.current_device()
         if self.quit_after:
@@ -1907,6 +2065,7 @@ class XPadZapApp(QMainWindow):
         self.flash_buf = b""
         self.flash_error = ""
         self.flash_trace = ""
+        self.failure_record_saved = None
         self.flash_fault = None
         self.flash_ok = False
         self.flash_unchanged = ""
@@ -1929,7 +2088,10 @@ class XPadZapApp(QMainWindow):
             self.busy = False
             p.deleteLater()
             return
-        p.start(self.core, ["flash", path, "--expect", target, "--confirmed-device", confirmed])
+        args = ["flash", path, "--expect", target, "--confirmed-device", confirmed]
+        if series:
+            args.extend(["--experimental-series-1914", "--allow-unverified"])
+        p.start(self.core, args)
         # Don't queue proof in Starting: a stop can arrive before there is a PID.
         if self.flash_proc is p:
             if p.state() == QProcess.ProcessState.Starting:
@@ -1956,7 +2118,10 @@ class XPadZapApp(QMainWindow):
         sent = False
         try:
             data = proof.encode("ascii")
-            if not self.quit_after:
+            now = consent_time()
+            if now is None or now > self.proof_deadline:
+                self.flash_error = "Installation consent expired before confirmation. No proof sent."
+            elif not self.quit_after:
                 sent = p.write(data) == len(data)
                 if not sent:
                     self.flash_error = "Could not send the controller confirmation."
@@ -2060,6 +2225,9 @@ class XPadZapApp(QMainWindow):
         if isinstance(j.get("fault"), dict) and j["fault"]:
             self.flash_fault = j["fault"]
         if "error" in j:
+            if j.get("record_saved") is False:
+                self.failure_record_saved = False
+                self.log("Could not save failure details. Preserve the original journal and the private stop message.")
             self.flash_error = str(j["error"] or "Update failed.")
         elif ev == "fault":
             self.flash_error = self.flash_error or "The engine reported an update fault."
@@ -2077,18 +2245,26 @@ class XPadZapApp(QMainWindow):
             self.stage_n = len(self.stage_ids)
             self.render_stages()
         elif ev == "session":
+            self.status_lbl.setText("Checking component versions. Don't unplug the controller.")
             self.stage_matched.clear()
             self.stage_cur = 0
             self.render_stages()
             self.log(f"Connection {j['n']}")
         elif ev == "waiting":
+            if self.flash_evidence.series:
+                self.stage_cur = 0
+                self.render_stages()
             self.status_lbl.setText("The controller is restarting. Don't unplug it.")
             self.log("Waiting for the controller to restart")
         elif ev in ("matched", "block"):
             self.show_part_progress(j)
         elif ev == "verify":
+            self.status_lbl.setText("Finalizing the update record. Don't unplug the controller.")
             self.log("Final component and input checks passed. Waiting for completion.")
         elif "event" not in j:
+            if self.flash_evidence.series:
+                self.log(f"Engine report: {j['commits_acknowledged']} commits acknowledged, "
+                         f"{j['data_blocks']} data blocks sent in {j['sessions']} sessions.")
             self.flash_ok = True
             self.flash_unchanged = self.upd_to if j["unchanged"] else ""
 
@@ -2107,7 +2283,9 @@ class XPadZapApp(QMainWindow):
             self.render_stages()
             return
         self.stage_matched.discard(part)
-        self.status_lbl.setText(f"Updating part {part} of {self.stage_n}. Don't unplug the controller.")
+        step = self.flash_evidence.order.index(part - 1) + 1
+        action = "Verifying" if self.flash_evidence.series and fraction == 1 else "Updating"
+        self.status_lbl.setText(f"{action} part {step} of {self.stage_n} (stage {j['stage']}). Don't unplug the controller.")
         pct = int(100 * fraction)
         self.stage_cur = part
         self.stage_pct = pct
@@ -2115,7 +2293,7 @@ class XPadZapApp(QMainWindow):
         if j["done"] == 1:
             self.flash_next = 25
         if pct >= self.flash_next:
-            self.log(f"  step {part}/{self.stage_n}: {pct}%")
+            self.log(f"  step {step}/{self.stage_n} (stage {j['stage']}): {pct}%")
             self.flash_next = pct + 25
 
     def flash_finished(self, p):
@@ -2128,7 +2306,7 @@ class XPadZapApp(QMainWindow):
 
     def _flash_finished(self, p):
         self.flash_read(p)
-        success = (self.flash_ok and not self.flash_error and not self.flash_fault and not self.flash_buf
+        success = (self.flash_confirmed and self.flash_ok and not self.flash_error and not self.flash_fault and not self.flash_buf
                    and p.exitCode() == 0 and p.exitStatus() == QProcess.ExitStatus.NormalExit)
         p.deleteLater()
         self.flash_proc = None
@@ -2165,6 +2343,9 @@ class XPadZapApp(QMainWindow):
             self.pbar.setValue(100)
             self.log("Finished. Reported versions match after restart and the input device returned.")
             rows = [f"<span style='color:#3ecf8e;'>✓ Reported versions match firmware {self.upd_to}</span>"]
+            if self.flash_evidence.series:
+                versions = " · ".join(f"Stage {stage}: {version}" for stage, _, _, version in self.flash_evidence.plan)
+                rows.append(f"{versions}<br>3 commits acknowledged · Input device returned")
             rows.append(f"<span style='color:#8b949e;'>Took {took}</span>")
             self.stage_lbl.setText("<br>".join(rows))
             self.elapsed_lbl.setText("Return to Step 1 and choose a controller before using Test Controller.")
@@ -2198,7 +2379,8 @@ class XPadZapApp(QMainWindow):
             self.elapsed_lbl.setText("")
             # Preserve a local stop even if a crash prevented the engine from saving its journal.
             self.local_failure = {"state": "failed", "to": self.upd_to, "error": err,
-                                  "fault": fault, "trace": self.flash_trace, "session_started": self.flash_started}
+                                  "fault": fault, "trace": self.flash_trace, "session_started": self.flash_started,
+                                  "record_saved": self.failure_record_saved}
             self.interrupted = self.local_failure
             message = stop_message(self.local_failure)
             self.resume_lbl.setText(message)
@@ -2211,75 +2393,48 @@ class XPadZapApp(QMainWindow):
     # ---------- dialogs ----------
     def show_manual_info(self):
         QMessageBox.information(self, "Your Own Firmware File",
-            "<b>What is this for?</b><br><br>"
-            "Normally XPadZap offers the official versions your controller supports, downloaded for you. "
-            "This option lets advanced users pick a <b>.bin</b> file themselves, for example a version they saved earlier.<br><br>"
-            "The file is checked against the checksum in its name, its internal layout, and the controller that is plugged in. "
-            "If it fails a check it cannot be used.")
+            "Use an original Microsoft <b>.bin</b> file saved earlier, with its original name. For Series 1914, "
+            "only MERL 5.23.6 is supported.<br><br>The engine checks the file, checksum, layout and connected model. "
+            "You still need the exact firmware check in Step 1. A file check alone never authorizes a write.")
 
     def early_software_popup(self):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("XPadZap is early software")
+        box.setWindowTitle("XPadZap Series · Early software")
         box.setTextFormat(Qt.TextFormat.RichText)
         box.setText(
-            "<b>XPadZap is early software, and updating a controller carries a risk.</b><br><br>"
-            "Only verified models (Xbox One S 1708) can be updated here, and only with a write-enabled engine. "
-            "Series 1914 updates are experimental and disabled here: a healthy 5.9 upgrade has not been tested on hardware. "
-            "Elite 2 and Adaptive updates are unverified and disabled. Exact firmware checks and probes reset the controller, can interrupt input and do not prove update safety.<br><br>"
-            "If an update is interrupted, a controller can stop working, and recovery isn't guaranteed. "
-            f"Please read the <a href='{RECOVERY_URL}' style='color:#e67e22;'>recovery guide</a> before you start. You use XPadZap at your own risk.<br><br>"
-            "If something goes wrong, stop and "
-            f"please get in touch via my <a href='{CONTACT_URL}' style='color:#e67e22;'>contact page</a>.<br><br>"
-            + GOOD_INTENT)
+            "<b>Exact checks restart the controller.</b> Input may not return, even if no firmware is written. "
+            "If you cannot recover the controller independently, stick to USB discovery.<br><br>"
+            + SERIES_RISK + "<br><br>Installation requires a write-enabled engine. Only One S 1708 and the Series 1914 "
+            "upgrade from 5.9.2709 to 5.23.6 are supported. Elite 2 and Adaptive writes are disabled.<br><br>"
+            "If an update stops, stay connected. Do not reset or retry. Preserve the update record and logs. "
+            "See RECOVERY.md for this fork.<br><br>" + DISCLAIMER)
         ok = box.addButton("I understand", QMessageBox.ButtonRole.AcceptRole)
         box.setDefaultButton(ok)
         box.exec()
 
     def show_risks(self):
         QMessageBox.warning(self, "Risks",
-            "<b>Please read before updating</b><br><br>"
-            f"• If something goes wrong during an update, a controller can stop working, and recovery isn't guaranteed. The <a href='{RECOVERY_URL}' style='color:#e67e22;'>recovery guide</a> lists what to try.<br>"
-            "• Don't unplug the controller or let anything interrupt the update. It takes a few minutes and the controller restarts several times. That is normal.<br>"
-            "• Only connect <b>one</b> controller.<br>"
-            "• If your controller works fine, you don't have to update it.<br>"
-            "• XPadZap is not made or supported by Microsoft and comes with no warranty. You use it at your own risk and NerdZap is not responsible for any damage.<br><br>"
-            + GOOD_INTENT)
+            SERIES_RISK + "<br><br>"
+            "• Connect only one controller. Do not unplug it or let the computer sleep during the update.<br>"
+            "• USB 5.23 alone is not proof of success. Wait for all three component checks and input restoration.<br>"
+            "• If the update stops, keep the controller connected. Do not reset or retry. Preserve the journal and logs. "
+            "See this fork's RECOVERY.md before taking any further action.<br><br>" + DISCLAIMER)
 
     def show_about(self):
         msg = QMessageBox(self)
-        msg.setWindowTitle("About XPadZap")
+        msg.setWindowTitle("About XPadZap Series")
         msg.setTextFormat(Qt.TextFormat.RichText)
-        link = "style='color: #e67e22; text-decoration: none;'"
         msg.setText(
-            f"<span style='font-size: 14px; color: #e67e22;'><b>XPadZap v{APP_VERSION} ({APP_STAGE})</b></span><br>"
-            "Developed by <a href='https://nerdzap.com' style='color: #c9d1d9; text-decoration: none;'>NerdZap.com</a><br><br>"
-            "XPadZap checks Xbox controller firmware on Linux and Steam Deck. Installation requires a write-enabled engine and a verified model. Recovery may require Windows.<br><br>"
-            "<b>Help and guides:</b><br>"
-            f"<a href='{TOOL_URL}' {link}>XPadZap page</a> | "
-            f"<a href='https://nerdzap.com/tools/xpadzap-info/' {link}>Documentation</a> | "
-            f"<a href='{RECOVERY_URL}' {link}>Recovery guide</a> | "
-            f"<a href='{CONTACT_URL}' {link}>Contact me</a><br><br>"
-            "<b>Support the Project:</b><br>"
-            f"<a href='https://buymeacoffee.com/nerdzap' {link}><b>Buy me a pint!</b></a><br><br>"
-            "<b>Follow NerdZap:</b><br>"
-            "<a href='https://youtube.com/@nerdzap' style='color: #FF4444; text-decoration: none;'><b>▶ Subscribe on YouTube</b></a><br>"
-            "<a href='https://x.com/TheNerdZap' style='color: #58a6ff; text-decoration: none;'>X (Twitter)</a> | "
-            "<a href='https://instagram.com/thenerdzap' style='color: #58a6ff; text-decoration: none;'>Instagram</a> | "
-            "<a href='https://facebook.com/nerdzap' style='color: #58a6ff; text-decoration: none;'>Facebook</a><br><br>"
-            "<b>More from NerdZap:</b><br>"
-            f"<a href='https://nerdzap.com/tools/deckzap/' {link}>DeckZap</a> | "
-            f"<a href='https://nerdzap.com/tools/winzapgo/' {link}>WinZapGo</a> | "
-            f"<a href='https://nerdzap.com/free-games/' {link}>Free PC games</a> | "
-            f"<a href='https://nerdzap.com/downloads/' {link}>Downloads</a> | "
-            f"<a href='https://nerdzap.com/status/' {link}>Game server status</a><br><br>"
-            "<b>Open Source Credits:</b><br>"
-            "<span style='color: #8b949e;'>• libusb • rusb • Qt / PyQt6</span><br><br>"
-            "<b>Disclaimer:</b><br>"
-            "<span style='font-size: 11px; color: #8b949e;'>Not affiliated with Microsoft or Valve. Firmware files are downloaded from Microsoft's own servers and stay on your computer. "
-            "This software is provided 'as-is', without warranty of any kind. If something goes wrong during an update, a controller can stop working. Use at your own risk. NerdZap is not responsible for any damage or data loss. " + GOOD_INTENT + "</span><br><br>"
-            f"<span style='font-size: 10px; color: #57606a;'>Firmware folder: {self.fw_dir or '...'}<br>© 2026 NerdZap. All rights reserved.</span>"
-        )
+            f"<span style='font-size: 15px; color: #f5a623;'><b>{APP_TITLE}</b></span><br><br>"
+            "Based on <a href='https://github.com/NerdZap/XPadZap' style='color:#f5a623;'>NerdZap’s XPadZap</a>. "
+            f"This is not an upstream release. <a href='{FORK_URL}'>Source and setup</a> · "
+            "<a href='https://github.com/wenekar/XPadZap/blob/series-gui/RECOVERY.md'>If an update stops</a><br><br>"
+            "Xbox controller firmware checks on Linux. A write-enabled engine supports One S 1708 and the experimental "
+            "Series 1914 upgrade from 5.9.2709 to MERL 5.23.6. This is not a recovery tool.<br><br>"
+            + DISCLAIMER + " See TESTED.md and RECOVERY.md for this fork’s limits.<br><br>"
+            "<span style='color:#8b949e;'>GPLv3 · libusb · rusb · Qt / PyQt6<br>"
+            f"Firmware folder: {html.escape(self.fw_dir or '...')}</span>")
         msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         msg.exec()
 
@@ -2350,6 +2505,7 @@ class XPadZapApp(QMainWindow):
             event.ignore()
             return
         self.quit_after = True
+        self.pending_install = None
         if self.sleep_lock is not None:
             event.ignore()  # the shutdown timer will close once the helper exits
             return

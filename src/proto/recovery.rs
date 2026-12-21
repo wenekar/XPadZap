@@ -2,20 +2,6 @@
 //! The only Link used here is a recording. Never replay captured bytes to USB.
 use super::*;
 
-#[cfg(all(target_os = "linux", feature = "legacy-1914"))]
-mod prefix;
-#[cfg(all(target_os = "linux", feature = "legacy-1914"))]
-pub(crate) use prefix::{matches_prefix, replay_pair, replay_ten, MAIN_STOP, TEN_STOP};
-
-#[cfg(any(test, all(target_os = "linux", feature = "legacy-1914")))]
-mod ten;
-#[cfg(all(target_os = "linux", feature = "legacy-1914"))]
-pub(crate) use ten::read_ten;
-#[cfg(any(test, all(target_os = "linux", feature = "legacy-1914", feature = "flash")))]
-pub(super) mod tail;
-#[cfg(all(target_os = "linux", feature = "legacy-1914", feature = "flash"))]
-pub(crate) use tail::tail_committed;
-
 pub(crate) const STOP: &str = "stage 3 changed since preflight outside the approved transition";
 
 struct Recording<'a> { rows: std::collections::VecDeque<&'a str> }
@@ -107,53 +93,6 @@ fn replay(plan: &Plan<'_>, body: &str) -> Result<(), String> {
     tape.note(&format!("STOPPED: {STOP}"))?;
     if !tape.rows.is_empty() { return Err("unexpected trailing traffic".into()); }
     Ok(())
-}
-
-pub(crate) fn legacy_snapshot(live: &[Version]) -> bool { live == series::RESTARTED_FOUR }
-
-// A separate entry point for an externally bound, durably reserved legacy
-// attempt. Neither a matching recording nor the version tuple is a permit.
-#[cfg(any(test, all(target_os = "linux", feature = "legacy-1914", feature = "flash")))]
-pub(super) fn legacy_update(plan: &Plan<'_>, live: &[Version]) -> Result<Update, String> {
-    if !matches!(plan.release, series::Release::Merl5236) || !legacy_snapshot(live) {
-        return Err(refuse_approval("requires the pinned MERL plan and exact post-restart component snapshot"));
-    }
-    // The immutable release fixes the layout including the shared pair. Start
-    // with no commits and no permission for further unexplained version changes.
-    Ok(Update { id: series::SERIES, snapshot: Snapshot::Checked(live.to_vec()), flashed: vec![false; 3],
-        shared_three: Some(2), allow_zero_three: true, series_four_restart: false, require_four_prefix: 0, main_only: false,
-        just_committed: None, last_bcd: None })
-}
-
-#[cfg(any(test, all(target_os = "linux", feature = "legacy-1914")))]
-pub(crate) fn main_snapshot(live: &[Version]) -> bool { live == series::MAIN_PENDING }
-
-#[cfg(any(test, all(target_os = "linux", feature = "legacy-1914", feature = "flash")))]
-pub(super) fn main_update(plan: &Plan<'_>, live: &[Version]) -> Result<Update, String> {
-    if !matches!(plan.release, series::Release::Merl5236) || !main_snapshot(live)
-        || plan[0].stage != 2 || plan[0].addr != 0x1000_5000 || plan[0].data.len() != 0x22000
-        || plan[0].data[0x21000..].iter().any(|&b| b != 0xff) {
-        return Err(refuse_approval("requires the exact deferred main snapshot and MERL padding"));
-    }
-    Ok(Update { id: series::SERIES, snapshot: Snapshot::Checked(live.to_vec()), flashed: vec![false; 3],
-        shared_three: None, allow_zero_three: false, series_four_restart: false, require_four_prefix: 0,
-        main_only: true, just_committed: None, last_bcd: None })
-}
-
-#[cfg(all(target_os = "linux", feature = "legacy-1914", feature = "flash"))]
-pub(crate) fn continue_once<L: Link>(permit: crate::api::legacy::Permit, open: impl UpdateConnections<L>,
-    plan: &Plan<'_>, live: &[Version], on: &mut dyn FnMut(Event)) -> Result<Vec<Vec<Op>>, String> {
-    use crate::api::legacy::Origin;
-    let update = match permit.mode() {
-        Origin::TenBlocks => return tail::finish(open, plan, live, on),
-        Origin::MainOnly => main_update(plan, live)?,
-        mode => {
-            let mut u = legacy_update(plan, live)?;
-            u.require_four_prefix = match mode { Origin::TwoBlocks => 2, Origin::FiveBlocks => 5, _ => 0 };
-            u
-        }
-    };
-    update_sessions(open, plan, update, on)
 }
 
 // Never expose arbitrary packet contents from protocol errors to CLI output.
